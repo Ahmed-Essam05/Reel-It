@@ -1,0 +1,226 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:photo_manager/photo_manager.dart';
+
+import '../services/collections_store.dart';
+
+/// Opens a bottom sheet to save [asset] into an existing collection or create
+/// a new one. Excludes the built-in "Liked" album.
+Future<void> showSaveToCollectionSheet(
+  BuildContext context,
+  CollectionsStore collectionsStore,
+  AssetEntity asset,
+) {
+  final messenger = ScaffoldMessenger.maybeOf(context);
+
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.grey.shade900,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (sheetContext) {
+      return ListenableBuilder(
+        listenable: collectionsStore,
+        builder: (builderContext, _) {
+          final names = collectionsStore.collectionNames;
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    child: Text(
+                      'Save to Collection',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  ListTile(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    leading: const CircleAvatar(
+                      backgroundColor: Color(0xFFFF2C55),
+                      child: Icon(Icons.add_rounded, color: Colors.white),
+                    ),
+                    title: const Text(
+                      'New Collection',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'Create a new album and save this video there',
+                      style: TextStyle(color: Colors.white54, fontSize: 12),
+                    ),
+                    onTap: () async {
+                      final created = await showDialog<String>(
+                        context: sheetContext,
+                        builder: (_) => _NewCollectionDialog(
+                          collectionsStore: collectionsStore,
+                          videoId: asset.id,
+                        ),
+                      );
+                      if (created != null && sheetContext.mounted) {
+                        Navigator.of(sheetContext).pop();
+                        messenger?.showSnackBar(
+                          SnackBar(content: Text('Saved to "$created".')),
+                        );
+                      }
+                    },
+                  ),
+                  if (names.isNotEmpty) ...[
+                    const Divider(color: Colors.white12, height: 20),
+                    for (final name in names)
+                      Builder(
+                        builder: (tileContext) {
+                          final isSaved = collectionsStore.isVideoInCollection(
+                            name,
+                            asset.id,
+                          );
+                          final count = collectionsStore
+                              .videoIdsFor(name)
+                              .length;
+                          return ListTile(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            leading: Icon(
+                              isSaved
+                                  ? Icons.bookmark_rounded
+                                  : Icons.bookmark_border_rounded,
+                              color: isSaved
+                                  ? const Color(0xFFFF2C55)
+                                  : Colors.white70,
+                            ),
+                            title: Text(
+                              name,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '$count ${count == 1 ? 'video' : 'videos'}',
+                              style: const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 12,
+                              ),
+                            ),
+                            trailing: Icon(
+                              isSaved
+                                  ? Icons.check_circle_rounded
+                                  : Icons.add_circle_outline_rounded,
+                              color: isSaved
+                                  ? const Color(0xFFFF2C55)
+                                  : Colors.white54,
+                            ),
+                            onTap: () => collectionsStore
+                                .toggleVideoInCollection(name, asset.id),
+                          );
+                        },
+                      ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    },
+  );
+}
+
+class _NewCollectionDialog extends StatefulWidget {
+  const _NewCollectionDialog({
+    required this.collectionsStore,
+    required this.videoId,
+  });
+
+  final CollectionsStore collectionsStore;
+  final String videoId;
+
+  @override
+  State<_NewCollectionDialog> createState() => _NewCollectionDialogState();
+}
+
+class _NewCollectionDialogState extends State<_NewCollectionDialog> {
+  final TextEditingController _controller = TextEditingController();
+  String? _errorText;
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final name = _controller.text.trim();
+    if (!CollectionsStore.isValidCollectionName(name)) {
+      setState(() {
+        _errorText = name.toLowerCase() == 'liked'
+            ? '"Liked" is reserved for liked videos'
+            : 'Enter a collection name';
+      });
+      return;
+    }
+
+    setState(() => _submitting = true);
+    final normalized = await widget.collectionsStore.createCollection(name);
+    if (normalized != null) {
+      await widget.collectionsStore.addVideoToCollection(
+        normalized,
+        widget.videoId,
+      );
+    }
+    if (mounted) {
+      Navigator.of(context).pop(normalized);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: Colors.grey.shade900,
+      title: const Text(
+        'New Collection',
+        style: TextStyle(color: Colors.white),
+      ),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        style: const TextStyle(color: Colors.white),
+        decoration: InputDecoration(
+          hintText: 'Collection name',
+          hintStyle: const TextStyle(color: Colors.white38),
+          errorText: _errorText,
+        ),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: _submit,
+          style: TextButton.styleFrom(
+            foregroundColor: const Color(0xFFFF2C55),
+          ),
+          child: const Text('Create & Save'),
+        ),
+      ],
+    );
+  }
+}
