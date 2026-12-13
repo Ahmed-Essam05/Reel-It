@@ -1,5 +1,7 @@
 package com.example.tiktok_video_gallery
 
+import android.app.RecoverableSecurityException
+import android.content.ClipData
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
@@ -9,6 +11,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.WindowManager
+import java.util.concurrent.Executors
 import java.io.ByteArrayOutputStream
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -16,7 +20,126 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     companion object {
+        private const val REQUEST_RENAME = 4081
         private const val CHANNEL = "com.example.tiktok_video_gallery/media_actions"
+    }
+
+    private data class Rename(val uri: Uri, val name: String, val result: MethodChannel.Result)
+    private var pendingRename: Rename? = null
+
+    private fun rename(request: Rename, canPrompt: Boolean = true) {
+        libraryWorker.execute {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, request.name)
+                }
+                val count = contentResolver.update(request.uri, values, null, null)
+                request.result.success(count > 0)
+            } catch (error: SecurityException) {
+                if (canPrompt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runOnUiThread { requestRenameAccess(request, error) }
+                } else {
+                    request.result.success(false)
+                }
+            } catch (error: Exception) {
+                request.result.success(false)
+            }
+        }
+    }
+
+    // Android may require write consent for a video owned by another app.
+    private fun requestRenameAccess(request: Rename, error: SecurityException) {
+        if (isDestroyed || isFinishing || pendingRename != null) {
+            request.result.success(false)
+            return
+        }
+        try {
+            val consent = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                    MediaStore.createWriteRequest(contentResolver, listOf(request.uri))
+                Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && error is RecoverableSecurityException ->
+                    error.userAction.actionIntent
+                else -> {
+                    request.result.success(false)
+                    return
+                }
+            }
+            pendingRename = request
+            startIntentSenderForResult(consent.intentSender, REQUEST_RENAME, null, 0, 0, 0)
+        } catch (error: Exception) {
+            pendingRename = null
+            request.result.success(false)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQUEST_RENAME) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val request = pendingRename ?: return
+        pendingRename = null
+        if (resultCode == RESULT_OK) rename(request, canPrompt = false)
+        else request.result.success(false)
+    }
+
+    private val previewWorker = Executors.newSingleThreadExecutor()
+    private val catalog = CatalogReader(this)
+    private val libraryWorker = Executors.newSingleThreadExecutor()
+    // Accessed only on previewWorker.
+    private var previewSession: Int? = null
+    private var retriever: MediaMetadataRetriever? = null
+
+    private fun closePreview() {
+        try {
+            retriever?.release()
+        } finally {
+            retriever = null
+            previewSession = null
+        }
+    }
+
+    private fun previewFrame(session: Int, id: Long, positionMs: Long): ByteArray? {
+        if (previewSession != session) {
+            closePreview()
+            retriever = MediaMetadataRetriever()
+            val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+            retriever!!.setDataSource(this, uri)
+            previewSession = session
+        }
+        val reader = retriever ?: return null
+        val time = positionMs * 1000L
+        val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+        val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            reader.getScaledFrameAtTime(time, option, 240, 240)
+        } else {
+            val original = reader.getFrameAtTime(time, option) ?: return null
+            val scale = 240f / maxOf(original.width, original.height)
+            if (scale >= 1f) original else try {
+                Bitmap.createScaledBitmap(original, maxOf(1, (original.width * scale).toInt()),
+                    maxOf(1, (original.height * scale).toInt()), true)
+            } finally {
+                original.recycle()
+            }
+        } ?: return null
+        return try {
+            ByteArrayOutputStream().use { out ->
+                frame.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                out.toByteArray()
+            }
+        } finally {
+            frame.recycle()
+        }
+    }
+
+    override fun onDestroy() {
+        pendingRename?.result?.success(false)
+        pendingRename = null
+        previewWorker.execute { closePreview() }
+        previewWorker.shutdown()
+        libraryWorker.execute { catalog.close() }
+        libraryWorker.shutdown()
+        super.onDestroy()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -25,6 +148,13 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "setKeepScreenOn" -> {
+                        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        if (call.arguments == true) window.addFlags(flag)
+                        else window.clearFlags(flag)
+                        result.success(null)
+                    }
+
                     "canManageMedia" -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             result.success(MediaStore.canManageMedia(this))
@@ -46,11 +176,11 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
-                    "deleteVideo" -> {
+                    "deleteVideo" -> libraryWorker.execute {
                         val id = call.argument<String>("id")?.toLongOrNull()
                         if (id == null) {
                             result.success(false)
-                            return@setMethodCallHandler
+                            return@execute
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                             MediaStore.canManageMedia(this)
@@ -70,29 +200,29 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
-                    "shareVideo" -> {
-                        val id = call.argument<String>("id")?.toLongOrNull()
-                        val title = call.argument<String>("title")
-                        if (id == null) {
-                            result.success(false)
-                            return@setMethodCallHandler
-                        }
+                    "shareVideo", "shareVideos" -> {
                         try {
-                            val uri = ContentUris.withAppendedId(
-                                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                                id
-                            )
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            val ids = call.argument<List<String>>("ids")
+                                ?: listOfNotNull(call.argument<String>("id"))
+                            require(ids.isNotEmpty())
+                            val videos = ids.mapTo(ArrayList()) {
+                                ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, it.toLong())
+                            }
+                            val multiple = videos.size > 1
+                            val shareIntent = Intent(if (multiple) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND).apply {
                                 type = "video/*"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                if (!title.isNullOrBlank()) {
-                                    putExtra(Intent.EXTRA_SUBJECT, title)
+                                if (multiple) {
+                                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, videos)
+                                } else {
+                                    putExtra(Intent.EXTRA_STREAM, videos.first())
+                                    call.argument<String>("title")?.let { putExtra(Intent.EXTRA_SUBJECT, it) }
+                                }
+                                clipData = ClipData.newRawUri("Video", videos.first()).also { clip ->
+                                    videos.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
                                 }
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
-                            val chooser = Intent.createChooser(shareIntent, "Share video")
-                            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            startActivity(chooser)
+                            startActivity(Intent.createChooser(shareIntent, if (multiple) "Share videos" else "Share video"))
                             result.success(true)
                         } catch (e: Exception) {
                             result.success(false)
@@ -101,84 +231,66 @@ class MainActivity : FlutterActivity() {
 
                     "renameVideo" -> {
                         val id = call.argument<String>("id")?.toLongOrNull()
-                        val newName = call.argument<String>("newName")?.trim()
-                        if (id == null || newName.isNullOrEmpty()) {
+                        val name = call.argument<String>("newName")?.trim()
+                        if (id == null || name.isNullOrEmpty()) {
                             result.success(false)
-                            return@setMethodCallHandler
+                        } else {
+                            val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                            rename(Rename(uri, name, result))
                         }
+                    }
+
+                    "catalogPage", "catalogDelta", "videoIds", "catalogRevision", "closeCatalog" -> libraryWorker.execute {
                         try {
-                            val uri = ContentUris.withAppendedId(
-                                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                                id
-                            )
-                            val values = ContentValues().apply {
-                                put(MediaStore.Video.Media.DISPLAY_NAME, newName)
+                            when (call.method) {
+                                "videoIds" -> result.success(catalog.videoIds())
+                                "catalogDelta" -> result.success(catalog.page("date", (call.arguments as Number).toLong()))
+                                "catalogRevision" -> result.success(catalog.revision())
+                                "catalogPage" -> result.success(catalog.page(call.arguments as String?))
+                                else -> {
+                                    catalog.close()
+                                    result.success(null)
+                                }
                             }
-                            val updatedRows = contentResolver.update(uri, values, null, null)
-                            result.success(updatedRows > 0)
-                        } catch (e: SecurityException) {
-                            result.success(false)
                         } catch (e: Exception) {
-                            result.success(false)
+                            catalog.close()
+                            result.error("media_query", e.message, null)
+                        }
+                    }
+
+                    "videoSizes" -> libraryWorker.execute {
+                        try {
+                            val sizes = HashMap<String, Long>()
+                            val columns = arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.SIZE)
+                            contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                                columns, null, null, null)?.use { cursor ->
+                                while (cursor.moveToNext()) sizes[cursor.getString(0)] = cursor.getLong(1)
+                            }
+                            result.success(sizes)
+                        } catch (e: Exception) {
+                            result.error("media_query", e.message, null)
                         }
                     }
 
                     "getVideoFrame" -> {
+                        val session = call.argument<Int>("session")
                         val id = call.argument<String>("id")?.toLongOrNull()
-                        val positionMs = call.argument<Number>("positionMs")?.toLong()
-                        if (id == null || positionMs == null) {
+                        val ms = call.argument<Number>("positionMs")?.toLong()
+                        if (session == null || id == null || ms == null) {
                             result.success(null)
-                            return@setMethodCallHandler
-                        }
-                        Thread {
-                            var retriever: MediaMetadataRetriever? = null
+                        } else previewWorker.execute {
                             try {
-                                val uri = ContentUris.withAppendedId(
-                                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                                    id
-                                )
-                                retriever = MediaMetadataRetriever()
-                                retriever.setDataSource(this, uri)
-                                val bitmap = retriever.getFrameAtTime(
-                                    positionMs * 1000L,
-                                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                )
-                                if (bitmap == null) {
-                                    runOnUiThread { result.success(null) }
-                                    return@Thread
-                                }
-                                val maxDim = 240
-                                val scale = minOf(
-                                    maxDim.toFloat() / bitmap.width,
-                                    maxDim.toFloat() / bitmap.height,
-                                    1f
-                                )
-                                val target = if (scale < 1f) {
-                                    Bitmap.createScaledBitmap(
-                                        bitmap,
-                                        (bitmap.width * scale).toInt().coerceAtLeast(1),
-                                        (bitmap.height * scale).toInt().coerceAtLeast(1),
-                                        true
-                                    )
-                                } else {
-                                    bitmap
-                                }
-                                val out = ByteArrayOutputStream()
-                                target.compress(Bitmap.CompressFormat.JPEG, 70, out)
-                                val bytes = out.toByteArray()
-                                if (target !== bitmap) {
-                                    target.recycle()
-                                }
-                                bitmap.recycle()
-                                runOnUiThread { result.success(bytes) }
+                                result.success(previewFrame(session, id, ms))
                             } catch (e: Exception) {
-                                runOnUiThread { result.success(null) }
-                            } finally {
-                                try {
-                                    retriever?.release()
-                                } catch (_: Exception) {}
+                                closePreview()
+                                result.success(null)
                             }
-                        }.start()
+                        }
+                    }
+
+                    "endFrameSession" -> previewWorker.execute {
+                        if (previewSession == call.arguments) closePreview()
+                        result.success(null)
                     }
 
                     else -> result.notImplemented()

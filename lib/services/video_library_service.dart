@@ -1,9 +1,13 @@
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
+import 'package:sqflite/sqflite.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import 'sort_store.dart';
+import 'catalog_source.dart';
+import 'video_index.dart';
 
 /// Handles Android video permission requests and local-only video discovery.
 class VideoLibraryService {
@@ -20,6 +24,9 @@ class VideoLibraryService {
       );
 
   final Map<String, int> _fileSizeCache = <String, int>{};
+
+  Future<PermissionState> currentPermission() =>
+      PhotoManager.getPermissionState(requestOption: _videoPermissionOption);
 
   Future<PermissionState> requestVideoPermission() {
     return PhotoManager.requestPermissionExtend(
@@ -68,6 +75,35 @@ class VideoLibraryService {
     }
   }
 
+  Future<bool> shareVideos(Set<String> ids) async {
+    if (ids.isEmpty) return false;
+    return await _mediaActionsChannel.invokeMethod<bool>('shareVideos', {
+          'ids': ids.toList(),
+        }) ??
+        false;
+  }
+
+  /// Request one system approval per batch. Stop on cancellation or error,
+  /// and only reconcile the IDs that Android reported as deleted.
+  Future<Set<String>> deleteVideos(Set<String> ids) async {
+    final deleted = <String>{};
+    final requested = ids.toList();
+    for (var i = 0; i < requested.length; i += 500) {
+      final batch = requested.sublist(i, min(i + 500, requested.length));
+      try {
+        final removed = await PhotoManager.editor.deleteWithIds(batch);
+        final confirmed = removed.toSet().intersection(batch.toSet());
+        deleted.addAll(confirmed);
+        if (confirmed.length != batch.length) break;
+      } on PlatformException catch (error) {
+        debugPrint('Batch delete stopped: $error');
+        break;
+      }
+    }
+    deleted.forEach(_fileSizeCache.remove);
+    return deleted;
+  }
+
   /// Renames [asset] on the device while preserving its file extension if omitted.
   Future<bool> renameVideo(AssetEntity asset, String newName) async {
     final trimmed = newName.trim();
@@ -76,9 +112,11 @@ class VideoLibraryService {
     var finalName = trimmed;
     final currentTitle = asset.title ?? '';
     final dotIndex = currentTitle.lastIndexOf('.');
-    if (dotIndex > 0 && !trimmed.contains('.')) {
+    if (dotIndex > 0) {
       final ext = currentTitle.substring(dotIndex);
-      finalName = '$trimmed$ext';
+      if (!trimmed.toLowerCase().endsWith(ext.toLowerCase())) {
+        finalName = '$trimmed$ext';
+      }
     }
 
     try {
@@ -97,47 +135,134 @@ class VideoLibraryService {
     return AssetEntity.fromId(assetId);
   }
 
+  static Future<void> setKeepScreenOn(bool enabled) async {
+    try {
+      await _mediaActionsChannel.invokeMethod<void>('setKeepScreenOn', enabled);
+    } on MissingPluginException {
+      return;
+    } on PlatformException catch (error) {
+      debugPrint('Could not change screen timeout: $error');
+    }
+  }
+
   /// Extracts a scaled JPEG frame for [assetId] at [positionMs] without
   /// interrupting the active video player.
   static Future<Uint8List?> getVideoFrame(
     String assetId,
     int positionMs,
+    int session,
   ) async {
     try {
       return await _mediaActionsChannel.invokeMethod<Uint8List>(
         'getVideoFrame',
-        <String, Object?>{'id': assetId, 'positionMs': positionMs},
+        <String, Object?>{
+          'id': assetId,
+          'positionMs': positionMs,
+          'session': session,
+        },
       );
     } on MissingPluginException {
       return null;
     }
   }
 
-  /// Loads all local videos on the device, newest first.
-  Future<List<AssetEntity>> loadAllVideos() async {
-    final albums = await PhotoManager.getAssetPathList(
-      type: RequestType.video,
-      hasAll: true,
-      onlyAll: true,
-      filterOption: FilterOptionGroup(
-        videoOption: const FilterOption(needTitle: true),
-        orders: const [
-          OrderOption(type: OrderOptionType.createDate, asc: false),
-        ],
-      ),
+  static Future<void> endFrameSession(int session) async {
+    try {
+      await _mediaActionsChannel.invokeMethod<void>('endFrameSession', session);
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  Future<List<AssetEntity>> loadCatalog(
+    VideoSortOrder order,
+    void Function(List<AssetEntity>) publish, {
+    Database? database,
+  }) async {
+    final source = CatalogSource();
+    final videos = <AssetEntity>[];
+    final elapsed = Stopwatch()..start();
+    var published = 0;
+    try {
+      await for (final rows in source.pages(order, database: database)) {
+        for (final row in rows) {
+          final video = catalogAsset(row);
+          _fileSizeCache[video.id] = row['bytes'] as int;
+          videos.add(video);
+        }
+        // Avoid copying the whole growing list on every fast cursor read.
+        if (order != VideoSortOrder.random &&
+            (published == 0 ||
+                videos.length >= published * 2 ||
+                elapsed.elapsedMilliseconds >= 200)) {
+          publish(List.unmodifiable(videos));
+          published = videos.length;
+          elapsed.reset();
+        }
+      }
+    } on DatabaseException {
+      return loadCatalog(order, publish);
+    } on PlatformException {
+      return _fallbackCatalog(order, publish);
+    } on MissingPluginException {
+      return _fallbackCatalog(order, publish);
+    }
+    // Apply exact case folding and date tie breaks once the scan completes.
+    return sortVideos(videos, order);
+  }
+
+  Future<List<AssetEntity>> _fallbackCatalog(
+    VideoSortOrder order,
+    void Function(List<AssetEntity>) publish,
+  ) async {
+    final size = order == VideoSortOrder.size;
+    final videos = await loadAllVideos(
+      largestFirst: size,
+      onFirstPage: size || order == VideoSortOrder.date ? publish : null,
     );
+    return size ? videos : sortVideos(videos, order);
+  }
 
-    if (albums.isEmpty) {
-      return const <AssetEntity>[];
+  /// Publish the first screen while the rest of the catalog is loading.
+  Future<List<AssetEntity>> loadAllVideos({
+    bool largestFirst = false,
+    void Function(List<AssetEntity>)? onFirstPage,
+  }) async {
+    final filter = largestFirst
+        ? (CustomFilter.sql(
+            where: '',
+            orderBy: [
+              OrderByItem.desc(CustomColumns.android.size),
+              OrderByItem.desc(CustomColumns.android.dateTaken),
+              OrderByItem.desc(CustomColumns.android.id),
+            ],
+          )..needTitle = true)
+        : FilterOptionGroup(
+            videoOption: const FilterOption(needTitle: true),
+            orders: const [
+              OrderOption(type: OrderOptionType.createDate, asc: false),
+            ],
+          );
+    const batchSize = 512;
+    var start = 0;
+    var size = onFirstPage == null ? batchSize : 60;
+    final byId = <String, AssetEntity>{};
+    while (true) {
+      final page = await PhotoManager.getAssetListRange(
+        type: RequestType.video,
+        filterOption: filter,
+        start: start,
+        end: start + size,
+      );
+      for (final video in page) {
+        byId[video.id] = video;
+      }
+      if (page.length < size) break;
+      if (start == 0) onFirstPage?.call(page);
+      start += size;
+      size = batchSize;
     }
-
-    final allVideosAlbum = albums.first;
-    final total = await allVideosAlbum.assetCountAsync;
-    if (total == 0) {
-      return const <AssetEntity>[];
-    }
-
-    return allVideosAlbum.getAssetListRange(start: 0, end: total);
+    return byId.values.toList(growable: false);
   }
 
   /// Returns a new list of [videos] ordered according to [sortOrder].
@@ -158,15 +283,11 @@ class VideoLibraryService {
             a.createDateSecond ?? 0,
           );
           if (byDate != 0) return byDate;
-          return (a.title ?? '').toLowerCase().compareTo(
-            (b.title ?? '').toLowerCase(),
-          );
+          return normalizedTitle(a).compareTo(normalizedTitle(b));
         });
       case VideoSortOrder.name:
         sorted.sort((a, b) {
-          final byName = (a.title ?? '').toLowerCase().compareTo(
-            (b.title ?? '').toLowerCase(),
-          );
+          final byName = normalizedTitle(a).compareTo(normalizedTitle(b));
           if (byName != 0) return byName;
           return (b.createDateSecond ?? 0).compareTo(a.createDateSecond ?? 0);
         });
@@ -192,6 +313,19 @@ class VideoLibraryService {
         .toList(growable: false);
     if (uncached.isEmpty) return;
 
+    try {
+      final sizes = await _mediaActionsChannel.invokeMapMethod<String, int>(
+        'videoSizes',
+      );
+      if (sizes != null) {
+        _fileSizeCache.addAll(sizes);
+        return;
+      }
+    } on PlatformException {
+      // Some providers reject bulk queries. Fall back to individual sizes.
+    } on MissingPluginException {
+      // Alternate platform implementations can still supply individual sizes.
+    }
     const batchSize = 32;
     for (var i = 0; i < uncached.length; i += batchSize) {
       final end = min(i + batchSize, uncached.length);

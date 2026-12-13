@@ -1,3 +1,4 @@
+import 'package:intl/intl.dart' show Bidi;
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 
@@ -252,7 +253,8 @@ class _RenameVideoDialogState extends State<_RenameVideoDialog> {
     final baseName = dotIndex > 0
         ? widget.initialName.substring(0, dotIndex)
         : widget.initialName;
-    _controller = TextEditingController(text: baseName);
+    _controller = TextEditingController(text: baseName)
+      ..selection = TextSelection(baseOffset: 0, extentOffset: baseName.length);
   }
 
   @override
@@ -281,6 +283,12 @@ class _RenameVideoDialogState extends State<_RenameVideoDialog> {
       content: TextField(
         controller: _controller,
         autofocus: true,
+        textDirection: Bidi.startsWithRtl(_controller.text)
+            ? TextDirection.rtl
+            : TextDirection.ltr,
+        onChanged: (_) => setState(() => _errorText = null),
+        autocorrect: false,
+        textInputAction: TextInputAction.done,
         style: const TextStyle(color: Colors.white),
         decoration: InputDecoration(
           hintText: 'Video name',

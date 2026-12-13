@@ -2,17 +2,38 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart';
 
-/// Persists user-created video collections/albums offline using [SharedPreferences].
+/// Keeps ordered album membership in memory with incremental SQLite writes.
 /// The built-in "Liked" album is managed separately by [LikesStore].
 class CollectionsStore extends ChangeNotifier {
   static const String _storageKey = 'saved_video_collections';
 
-  final Map<String, List<String>> _collections = <String, List<String>>{};
+  final Map<String, Set<String>> _collections = <String, Set<String>>{};
   SharedPreferences? _prefs;
+  Database? _db;
 
-  List<String> get collectionNames =>
-      List<String>.unmodifiable(_collections.keys);
+  final _pinned = <String>{};
+  bool isPinned(String name) => _pinned.contains(name);
+
+  List<String> get collectionNames => List.unmodifiable([
+    ..._collections.keys.where(isPinned),
+    ..._collections.keys.where((name) => !isPinned(name)),
+  ]);
+
+  Future<void> togglePin(String name) async {
+    if (!_collections.containsKey(name)) return;
+    if (!_pinned.remove(name)) _pinned.add(name);
+    notifyListeners();
+    await _persist((batch) {
+      batch.update(
+        'albums',
+        {'pinned': isPinned(name) ? 1 : 0},
+        where: 'name = ?',
+        whereArgs: [name],
+      );
+    });
+  }
 
   List<String> videoIdsFor(String collectionName) {
     final ids = _collections[collectionName];
@@ -24,11 +45,22 @@ class CollectionsStore extends ChangeNotifier {
     return _collections[collectionName]?.contains(videoId) ?? false;
   }
 
-  bool isSavedInAnyCollection(String videoId) {
-    for (final ids in _collections.values) {
-      if (ids.contains(videoId)) return true;
+  final _memberships = <String, int>{};
+
+  bool isSavedInAnyCollection(String videoId) =>
+      _memberships.containsKey(videoId);
+
+  void _addMembership(String id) {
+    _memberships[id] = (_memberships[id] ?? 0) + 1;
+  }
+
+  void _removeMembership(String id) {
+    final count = _memberships[id]!;
+    if (count == 1) {
+      _memberships.remove(id);
+    } else {
+      _memberships[id] = count - 1;
     }
-    return false;
   }
 
   /// Returns `true` if [name] is valid (non-empty and not reserved "Liked").
@@ -37,28 +69,45 @@ class CollectionsStore extends ChangeNotifier {
     return trimmed.isNotEmpty && trimmed.toLowerCase() != 'liked';
   }
 
-  Future<void> load() async {
-    _prefs ??= await SharedPreferences.getInstance();
-    final raw = _prefs!.getString(_storageKey);
+  Future<void> load({Database? database}) async {
+    _db = database;
     _collections.clear();
+    _pinned.clear();
+    if (database != null) {
+      for (final row in await database.query('albums', orderBy: 'rowid')) {
+        _collections[row['name'] as String] = <String>{};
+        if (row['pinned'] == 1) _pinned.add(row['name'] as String);
+      }
+      for (final row in await database.query('members', orderBy: 'rowid')) {
+        _collections[row['album']]?.add(row['id'] as String);
+      }
+    } else {
+      _prefs ??= await SharedPreferences.getInstance();
+      _pinned.addAll(_prefs!.getStringList('pinned_collections') ?? []);
+      final raw = _prefs!.getString(_storageKey);
 
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map<String, dynamic>) {
-          for (final entry in decoded.entries) {
-            if (!isValidCollectionName(entry.key)) continue;
-            final list = entry.value;
-            if (list is List) {
-              _collections[entry.key.trim()] = list
-                  .whereType<String>()
-                  .toList();
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            for (final entry in decoded.entries) {
+              if (!isValidCollectionName(entry.key)) continue;
+              final list = entry.value;
+              if (list is List) {
+                _collections[entry.key.trim()] = list
+                    .whereType<String>()
+                    .toSet();
+              }
             }
           }
+        } catch (_) {
+          // Ignore corrupted preference payload and start clean.
         }
-      } catch (_) {
-        // Ignore corrupted preference payload and start clean.
       }
+    }
+    _memberships.clear();
+    for (final ids in _collections.values) {
+      ids.forEach(_addMembership);
     }
     notifyListeners();
   }
@@ -72,25 +121,36 @@ class CollectionsStore extends ChangeNotifier {
     final existingKey = _findKeyCaseInsensitive(trimmed);
     if (existingKey != null) return existingKey;
 
-    _collections[trimmed] = <String>[];
+    _collections[trimmed] = <String>{};
     notifyListeners();
-    await _persist();
+    await _persist((batch) {
+      batch.insert('albums', {'name': trimmed});
+    });
     return trimmed;
   }
 
-  Future<void> addVideoToCollection(
-    String collectionName,
-    String videoId,
-  ) async {
-    final key = _findKeyCaseInsensitive(collectionName) ?? collectionName.trim();
-    if (!isValidCollectionName(key)) return;
+  Future<void> addVideoToCollection(String name, String id) =>
+      addVideosToCollection(name, [id]);
 
-    final list = _collections.putIfAbsent(key, () => <String>[]);
-    if (!list.contains(videoId)) {
-      list.add(videoId);
-      notifyListeners();
-      await _persist();
-    }
+  Future<void> addVideosToCollection(String name, Iterable<String> ids) async {
+    final key = _findKeyCaseInsensitive(name) ?? name.trim();
+    if (!isValidCollectionName(key)) return;
+    final list = _collections.putIfAbsent(key, () => <String>{});
+    final added = ids.where(list.add).toList();
+    if (added.isEmpty) return;
+    added.forEach(_addMembership);
+    notifyListeners();
+    await _persist((batch) {
+      batch.insert('albums', {
+        'name': key,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      for (final id in added) {
+        batch.insert('members', {
+          'album': key,
+          'id': id,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+    });
   }
 
   Future<void> removeVideoFromCollection(
@@ -100,8 +160,15 @@ class CollectionsStore extends ChangeNotifier {
     final list = _collections[collectionName];
     if (list == null) return;
     if (list.remove(videoId)) {
+      _removeMembership(videoId);
       notifyListeners();
-      await _persist();
+      await _persist((batch) {
+        batch.delete(
+          'members',
+          where: 'album = ? AND id = ?',
+          whereArgs: [collectionName, videoId],
+        );
+      });
     }
   }
 
@@ -117,23 +184,34 @@ class CollectionsStore extends ChangeNotifier {
   }
 
   Future<void> deleteCollection(String collectionName) async {
-    if (_collections.remove(collectionName) != null) {
+    final removed = _collections.remove(collectionName);
+    if (removed != null) {
+      _pinned.remove(collectionName);
+      removed.forEach(_removeMembership);
       notifyListeners();
-      await _persist();
+      await _persist((batch) {
+        batch.delete('albums', where: 'name = ?', whereArgs: [collectionName]);
+      });
     }
   }
 
-  Future<void> removeVideoEverywhere(String videoId) async {
-    var changed = false;
+  Future<void> removeVideoEverywhere(String id) => removeVideosEverywhere({id});
+
+  Future<void> removeVideosEverywhere(Set<String> ids) async {
+    final removed = ids.where(_memberships.containsKey).toList();
+    if (removed.isEmpty) return;
     for (final list in _collections.values) {
-      if (list.remove(videoId)) {
-        changed = true;
+      list.removeAll(removed);
+    }
+    for (final id in removed) {
+      _memberships.remove(id);
+    }
+    notifyListeners();
+    await _persist((batch) {
+      for (final id in removed) {
+        batch.delete('members', where: 'id = ?', whereArgs: [id]);
       }
-    }
-    if (changed) {
-      notifyListeners();
-      await _persist();
-    }
+    });
   }
 
   String? _findKeyCaseInsensitive(String name) {
@@ -144,8 +222,19 @@ class CollectionsStore extends ChangeNotifier {
     return null;
   }
 
-  Future<void> _persist() async {
+  Future<void> _persist(void Function(Batch) write) async {
+    final db = _db;
+    if (db != null) {
+      final batch = db.batch();
+      write(batch);
+      await batch.commit(noResult: true);
+      return;
+    }
     _prefs ??= await SharedPreferences.getInstance();
-    await _prefs!.setString(_storageKey, jsonEncode(_collections));
+    await _prefs!.setStringList('pinned_collections', _pinned.toList());
+    await _prefs!.setString(
+      _storageKey,
+      jsonEncode(_collections.map((name, ids) => MapEntry(name, ids.toList()))),
+    );
   }
 }

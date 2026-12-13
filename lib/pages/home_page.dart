@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
+import '../services/playback_store.dart';
+import '../widgets/video_selection.dart';
 import '../services/sort_store.dart';
+import '../services/video_index.dart';
 import '../widgets/save_collection_sheet.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_grid_tile.dart';
@@ -20,7 +25,12 @@ enum _DatePreset { any, today, last7Days, last30Days, custom }
 class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
+    this.playback,
+    this.batch,
     required this.videos,
+    this.loadingMore = false,
+    this.onSettings,
+    this.onHistory,
     required this.likesStore,
     required this.sortOrder,
     required this.onSelectSortOrder,
@@ -34,6 +44,11 @@ class HomePage extends StatefulWidget {
   });
 
   final List<AssetEntity> videos;
+  final bool loadingMore;
+  final VoidCallback? onSettings;
+  final VoidCallback? onHistory;
+  final PlaybackStore? playback;
+  final BatchActions? batch;
   final LikesStore likesStore;
   final CollectionsStore? collectionsStore;
   final VideoSortOrder sortOrder;
@@ -49,14 +64,41 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with VideoSelection {
   final TextEditingController _searchController = TextEditingController();
+  Timer? _searchDebounce;
+
+  void _onSearchChanged(String value) {
+    _searchDebounce?.cancel();
+    if (value.isEmpty) {
+      setState(() => _searchQuery = '');
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 200), () {
+      setState(() => _searchQuery = value);
+    });
+  }
+
   String _searchQuery = '';
   DateTimeRange? _dateRange;
   String? _dateLabel;
+  bool _feedOpen = false;
+  final ValueNotifier<List<AssetEntity>> _feedVideos = ValueNotifier([]);
+
+  @override
+  void didUpdateWidget(HomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.videos != widget.videos && _feedOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _feedOpen) _feedVideos.value = _filteredVideos();
+      });
+    }
+  }
 
   @override
   void dispose() {
+    _feedVideos.dispose();
+    _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -86,7 +128,7 @@ class _HomePageState extends State<HomePage> {
     return widget.videos
         .where((video) {
           if (query.isNotEmpty) {
-            final title = (video.title ?? '').toLowerCase();
+            final title = normalizedTitle(video);
             if (!title.contains(query)) return false;
           }
           if (start != null && end != null) {
@@ -273,6 +315,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _clearFilters() {
+    _searchDebounce?.cancel();
     _searchController.clear();
     setState(() {
       _searchQuery = '';
@@ -281,17 +324,17 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  Future<void> _openVideoFromIndex(
-    List<AssetEntity> list,
-    int index,
-  ) async {
-    var routeVideos = List<AssetEntity>.of(list);
+  Future<void> _openVideoFromIndex(List<AssetEntity> list, int index) async {
+    _feedOpen = true;
+    _feedVideos.value = list;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => StatefulBuilder(
-          builder: (routeContext, setRouteState) {
+        builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
+          valueListenable: _feedVideos,
+          builder: (routeContext, routeVideos, _) {
             Widget buildFeed(bool isActive) {
               return VideoFeedPage(
+                playback: widget.playback,
                 videos: routeVideos,
                 likesStore: widget.likesStore,
                 collectionsStore: widget.collectionsStore,
@@ -306,12 +349,10 @@ class _HomePageState extends State<HomePage> {
                     : (deletedAsset) async {
                         final ok = await widget.onDeleteVideo!(deletedAsset);
                         if (ok && routeContext.mounted) {
-                          setRouteState(() {
-                            routeVideos = routeVideos
-                                .where((v) => v.id != deletedAsset.id)
-                                .toList(growable: false);
-                          });
-                          if (routeVideos.isEmpty) {
+                          _feedVideos.value = _feedVideos.value
+                              .where((v) => v.id != deletedAsset.id)
+                              .toList(growable: false);
+                          if (_feedVideos.value.isEmpty) {
                             Navigator.of(routeContext).pop();
                           }
                         }
@@ -335,12 +376,15 @@ class _HomePageState extends State<HomePage> {
         ),
       ),
     );
+    _feedOpen = false;
     widget.onOverlaysVisibilityChanged?.call(false);
   }
 
   Future<void> _showVideoOptions(AssetEntity asset) async {
     final isLiked = widget.likesStore.isLiked(asset.id);
-    final title = asset.title?.isNotEmpty == true ? asset.title! : 'Local Video';
+    final title = asset.title?.isNotEmpty == true
+        ? asset.title!
+        : 'Local Video';
 
     final action = await showModalBottomSheet<_HomeVideoAction>(
       context: context,
@@ -396,9 +440,8 @@ class _HomePageState extends State<HomePage> {
                       'Share',
                       style: TextStyle(color: Colors.white),
                     ),
-                    onTap: () => Navigator.of(
-                      sheetContext,
-                    ).pop(_HomeVideoAction.share),
+                    onTap: () =>
+                        Navigator.of(sheetContext).pop(_HomeVideoAction.share),
                   ),
                 if (widget.collectionsStore != null)
                   ListTile(
@@ -410,9 +453,8 @@ class _HomePageState extends State<HomePage> {
                       'Save to Collection',
                       style: TextStyle(color: Colors.white),
                     ),
-                    onTap: () => Navigator.of(
-                      sheetContext,
-                    ).pop(_HomeVideoAction.save),
+                    onTap: () =>
+                        Navigator.of(sheetContext).pop(_HomeVideoAction.save),
                   ),
                 ListTile(
                   leading: Icon(
@@ -436,9 +478,8 @@ class _HomePageState extends State<HomePage> {
                       'Delete',
                       style: TextStyle(color: Color(0xFFFF2C55)),
                     ),
-                    onTap: () => Navigator.of(
-                      sheetContext,
-                    ).pop(_HomeVideoAction.delete),
+                    onTap: () =>
+                        Navigator.of(sheetContext).pop(_HomeVideoAction.delete),
                   ),
               ],
             ),
@@ -491,259 +532,363 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final filtered = _filteredVideos();
-    final hasActiveFilter = _searchQuery.trim().isNotEmpty || _dateRange != null;
+    final hasActiveFilter =
+        _searchQuery.trim().isNotEmpty || _dateRange != null;
 
     return ListenableBuilder(
       listenable: widget.likesStore,
       builder: (context, _) {
         return SafeArea(
-          child: CustomScrollView(
-            slivers: [
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'All Videos',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  hasActiveFilter
-                                      ? '${filtered.length} of ${widget.videos.length} videos'
-                                      : '${widget.videos.length} ${widget.videos.length == 1 ? 'video' : 'videos'} on device',
-                                  style: const TextStyle(
-                                    color: Colors.white54,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          ActionChip(
-                            avatar: Icon(
-                              widget.sortOrder == VideoSortOrder.random
-                                  ? Icons.shuffle_rounded
-                                  : Icons.sort_rounded,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            label: Text(
-                              widget.sortOrder.label,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            backgroundColor: Colors.grey.shade900,
-                            side: const BorderSide(color: Colors.white24),
-                            onPressed: _openSortSheet,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: _searchController,
-                              onChanged: (value) =>
-                                  setState(() => _searchQuery = value),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                              ),
-                              decoration: InputDecoration(
-                                hintText: 'Search videos by name...',
-                                hintStyle: const TextStyle(
-                                  color: Colors.white38,
-                                  fontSize: 14,
-                                ),
-                                prefixIcon: const Icon(
-                                  Icons.search_rounded,
-                                  color: Colors.white54,
-                                  size: 20,
-                                ),
-                                suffixIcon: _searchQuery.isNotEmpty
-                                    ? IconButton(
-                                        icon: const Icon(
-                                          Icons.clear_rounded,
-                                          color: Colors.white54,
-                                          size: 18,
+          child: Column(
+            children: [
+              if (selecting)
+                selectionBar(filtered, widget.collectionsStore!, widget.batch!),
+              Expanded(
+                child: CustomScrollView(
+                  slivers: [
+                    if (!selecting)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        const Text(
+                                          'All Videos',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 22,
+                                            fontWeight: FontWeight.w700,
+                                          ),
                                         ),
-                                        onPressed: () {
-                                          _searchController.clear();
-                                          setState(() => _searchQuery = '');
-                                        },
-                                      )
-                                    : null,
-                                filled: true,
-                                fillColor: Colors.grey.shade900,
-                                isDense: true,
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 10,
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: const BorderSide(
-                                    color: Colors.white12,
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          widget.loadingMore
+                                              ? 'Loading library… ${widget.videos.length} videos loaded'
+                                              : hasActiveFilter
+                                              ? '${filtered.length} of ${widget.videos.length} videos'
+                                              : '${widget.videos.length} ${widget.videos.length == 1 ? 'video' : 'videos'} on device',
+                                          style: const TextStyle(
+                                            color: Colors.white54,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: const BorderSide(
-                                    color: Colors.white12,
+                                  ActionChip(
+                                    avatar: Icon(
+                                      widget.sortOrder == VideoSortOrder.random
+                                          ? Icons.shuffle_rounded
+                                          : Icons.sort_rounded,
+                                      size: 18,
+                                      color: Colors.white,
+                                    ),
+                                    label: Text(
+                                      widget.sortOrder.label,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    backgroundColor: Colors.grey.shade900,
+                                    side: const BorderSide(
+                                      color: Colors.white24,
+                                    ),
+                                    onPressed: _openSortSheet,
                                   ),
+                                ],
+                              ),
+                              if (widget.onSettings != null ||
+                                  widget.batch != null)
+                                Row(
+                                  children: [
+                                    if (widget.onHistory != null)
+                                      TextButton.icon(
+                                        onPressed: widget.onHistory,
+                                        icon: const Icon(Icons.history),
+                                        label: const Text('Watch history'),
+                                      ),
+                                    const Spacer(),
+                                    if (widget.batch != null &&
+                                        widget.collectionsStore != null)
+                                      IconButton(
+                                        tooltip: 'Select videos',
+                                        onPressed: filtered.isEmpty
+                                            ? null
+                                            : () {
+                                                FocusScope.of(context)
+                                                    .unfocus();
+                                                _searchDebounce?.cancel();
+                                                _searchQuery =
+                                                    _searchController.text;
+                                                startSelection();
+                                              },
+                                        icon: const Icon(
+                                          Icons.checklist_rounded,
+                                        ),
+                                      ),
+                                    if (widget.onSettings != null)
+                                      IconButton(
+                                        tooltip: 'Settings',
+                                        onPressed: widget.onSettings,
+                                        icon: const Icon(
+                                          Icons.settings_outlined,
+                                        ),
+                                      ),
+                                  ],
                                 ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: const BorderSide(
+                              if (widget.playback != null && !hasActiveFilter)
+                                ListenableBuilder(
+                                  listenable: Listenable.merge([
+                                    widget.playback,
+                                    widget.playback!.history,
+                                  ]),
+                                  builder: (_, _) {
+                                    final store = widget.playback!;
+                                    final id = store.latest;
+                                    if (!store.continueWatching || id == null) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    final video = VideoIndex(filtered)[id];
+                                    if (video == null) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    final position = store.position(id);
+                                    final time =
+                                        '${position.inMinutes}:${(position.inSeconds % 60).toString().padLeft(2, "0")}';
+                                    return ListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      leading: const Icon(
+                                        Icons.play_circle_outline,
+                                      ),
+                                      title: const Text('Continue watching'),
+                                      subtitle: Text(
+                                        video.title ?? 'Local Video',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      trailing: Text(time),
+                                      onTap: () => _openVideoFromIndex(
+                                        filtered,
+                                        filtered.indexOf(video),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              const SizedBox(height: 12),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _searchController,
+                                      onChanged: _onSearchChanged,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 14,
+                                      ),
+                                      decoration: InputDecoration(
+                                        hintText: 'Search videos by name...',
+                                        hintStyle: const TextStyle(
+                                          color: Colors.white38,
+                                          fontSize: 14,
+                                        ),
+                                        prefixIcon: const Icon(
+                                          Icons.search_rounded,
+                                          color: Colors.white54,
+                                          size: 20,
+                                        ),
+                                        suffixIcon: _searchQuery.isNotEmpty
+                                            ? IconButton(
+                                                icon: const Icon(
+                                                  Icons.clear_rounded,
+                                                  color: Colors.white54,
+                                                  size: 18,
+                                                ),
+                                                onPressed: () {
+                                                  _searchController.clear();
+                                                  _onSearchChanged('');
+                                                },
+                                              )
+                                            : null,
+                                        filled: true,
+                                        fillColor: Colors.grey.shade900,
+                                        isDense: true,
+                                        contentPadding:
+                                            const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 10,
+                                            ),
+                                        border: OutlineInputBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
+                                          borderSide: const BorderSide(
+                                            color: Colors.white12,
+                                          ),
+                                        ),
+                                        enabledBorder: OutlineInputBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
+                                          borderSide: const BorderSide(
+                                            color: Colors.white12,
+                                          ),
+                                        ),
+                                        focusedBorder: OutlineInputBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
+                                          borderSide: const BorderSide(
+                                            color: Color(0xFFFF2C55),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  IconButton(
+                                    tooltip: 'Filter by date',
+                                    onPressed: _openDateFilterSheet,
+                                    style: IconButton.styleFrom(
+                                      backgroundColor: _dateRange != null
+                                          ? const Color(0xFFFF2C55)
+                                          : Colors.grey.shade900,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                        side: BorderSide(
+                                          color: _dateRange != null
+                                              ? const Color(0xFFFF2C55)
+                                              : Colors.white12,
+                                        ),
+                                      ),
+                                    ),
+                                    icon: const Icon(
+                                      Icons.date_range_rounded,
+                                      color: Colors.white,
+                                      size: 20,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (_dateLabel != null) ...[
+                                const SizedBox(height: 8),
+                                InputChip(
+                                  avatar: const Icon(
+                                    Icons.calendar_today_rounded,
+                                    size: 14,
+                                    color: Colors.white,
+                                  ),
+                                  label: Text(
+                                    _dateLabel!,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  deleteIcon: const Icon(
+                                    Icons.close_rounded,
+                                    size: 16,
+                                    color: Colors.white70,
+                                  ),
+                                  onDeleted: () => setState(() {
+                                    _dateRange = null;
+                                    _dateLabel = null;
+                                  }),
+                                  backgroundColor: const Color(0xFFFF2C55)
+                                      .withValues(alpha: 0.25),
+                                  side: const BorderSide(
                                     color: Color(0xFFFF2C55),
                                   ),
                                 ),
-                              ),
-                            ),
+                              ],
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          IconButton(
-                            tooltip: 'Filter by date',
-                            onPressed: _openDateFilterSheet,
-                            style: IconButton.styleFrom(
-                              backgroundColor: _dateRange != null
-                                  ? const Color(0xFFFF2C55)
-                                  : Colors.grey.shade900,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                                side: BorderSide(
-                                  color: _dateRange != null
-                                      ? const Color(0xFFFF2C55)
-                                      : Colors.white12,
-                                ),
-                              ),
-                            ),
-                            icon: const Icon(
-                              Icons.date_range_rounded,
-                              color: Colors.white,
-                              size: 20,
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (_dateLabel != null) ...[
-                        const SizedBox(height: 8),
-                        InputChip(
-                          avatar: const Icon(
-                            Icons.calendar_today_rounded,
-                            size: 14,
-                            color: Colors.white,
-                          ),
-                          label: Text(
-                            _dateLabel!,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          deleteIcon: const Icon(
-                            Icons.close_rounded,
-                            size: 16,
-                            color: Colors.white70,
-                          ),
-                          onDeleted: () => setState(() {
-                            _dateRange = null;
-                            _dateLabel = null;
-                          }),
-                          backgroundColor: const Color(
-                            0xFFFF2C55,
-                          ).withValues(alpha: 0.25),
-                          side: const BorderSide(color: Color(0xFFFF2C55)),
                         ),
-                      ],
-                    ],
-                  ),
+                      ),
+                    if (filtered.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  hasActiveFilter
+                                      ? Icons.search_off_rounded
+                                      : Icons.videocam_off_outlined,
+                                  size: 44,
+                                  color: Colors.white30,
+                                ),
+                                const SizedBox(height: 12),
+                                Text(
+                                  hasActiveFilter
+                                      ? 'No matching videos'
+                                      : 'No videos found on this phone yet.',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 16,
+                                  ),
+                                ),
+                                if (hasActiveFilter) ...[
+                                  const SizedBox(height: 12),
+                                  TextButton(
+                                    onPressed: _clearFilters,
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: const Color(0xFFFF2C55),
+                                    ),
+                                    child: const Text('Clear Filters'),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      SliverPadding(
+                        padding: const EdgeInsets.all(2),
+                        sliver: SliverGrid(
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 3,
+                                mainAxisSpacing: 2,
+                                crossAxisSpacing: 2,
+                                childAspectRatio: 9 / 14,
+                              ),
+                          delegate: SliverChildBuilderDelegate((
+                            context,
+                            index,
+                          ) {
+                            final asset = filtered[index];
+                            return VideoGridTile(
+                              asset: asset,
+                              isLiked: widget.likesStore.isLiked(asset.id),
+                              selected: selected(asset.id),
+                              onTap: selecting
+                                  ? () => toggleSelection(asset.id)
+                                  : () => _openVideoFromIndex(filtered, index),
+                              onLongPress: selecting
+                                  ? null
+                                  : () => _showVideoOptions(asset),
+                            );
+                          }, childCount: filtered.length),
+                        ),
+                      ),
+                  ],
                 ),
               ),
-              if (filtered.isEmpty)
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            hasActiveFilter
-                                ? Icons.search_off_rounded
-                                : Icons.videocam_off_outlined,
-                            size: 44,
-                            color: Colors.white30,
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            hasActiveFilter
-                                ? 'No matching videos'
-                                : 'No videos found on this phone yet.',
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 16,
-                            ),
-                          ),
-                          if (hasActiveFilter) ...[
-                            const SizedBox(height: 12),
-                            TextButton(
-                              onPressed: _clearFilters,
-                              style: TextButton.styleFrom(
-                                foregroundColor: const Color(0xFFFF2C55),
-                              ),
-                              child: const Text('Clear Filters'),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                )
-              else
-                SliverPadding(
-                  padding: const EdgeInsets.all(2),
-                  sliver: SliverGrid(
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 3,
-                          mainAxisSpacing: 2,
-                          crossAxisSpacing: 2,
-                          childAspectRatio: 9 / 14,
-                        ),
-                    delegate: SliverChildBuilderDelegate(
-                      (context, index) {
-                        final asset = filtered[index];
-                        return VideoGridTile(
-                          asset: asset,
-                          isLiked: widget.likesStore.isLiked(asset.id),
-                          onTap: () => _openVideoFromIndex(filtered, index),
-                          onLongPress: () => _showVideoOptions(asset),
-                        );
-                      },
-                      childCount: filtered.length,
-                    ),
-                  ),
-                ),
             ],
           ),
         );

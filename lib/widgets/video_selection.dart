@@ -1,0 +1,166 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:photo_manager/photo_manager.dart';
+
+import '../services/collections_store.dart';
+import 'save_collection_sheet.dart';
+
+class BatchActions {
+  const BatchActions({required this.share, required this.delete});
+  final Future<bool> Function(Set<String>) share;
+  final Future<Set<String>> Function(Set<String>) delete;
+}
+
+mixin VideoSelection<T extends StatefulWidget> on State<T> {
+  final _selected = <String>{};
+  LocalHistoryEntry? _entry;
+  bool _busy = false;
+  bool get selecting => _entry != null;
+  bool? selected(String id) => selecting ? _selected.contains(id) : null;
+
+  void startSelection() {
+    if (selecting) return;
+    final entry = LocalHistoryEntry(
+      onRemove: () {
+        if (!mounted) return;
+        setState(() {
+          _entry = null;
+          _selected.clear();
+        });
+      },
+    );
+    ModalRoute.of(context)!.addLocalHistoryEntry(entry);
+    setState(() => _entry = entry);
+  }
+
+  void toggleSelection(String id) {
+    if (_busy) return;
+    setState(() {
+      if (!_selected.remove(id)) _selected.add(id);
+    });
+  }
+
+  void _message(String text) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
+
+  Future<void> _run(Future<bool> Function(Set<String>) action) async {
+    if (_busy || _selected.isEmpty) return;
+    final entry = _entry;
+    setState(() => _busy = true);
+    try {
+      final done = await action(Set.unmodifiable(_selected));
+      if (done && mounted && _entry == entry) entry?.remove();
+    } catch (error) {
+      _message('Could not complete the selection. Check access and try again.');
+      debugPrint('Selection failed: $error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget selectionBar(
+    List<AssetEntity> videos,
+    CollectionsStore store,
+    BatchActions actions,
+  ) {
+    _selected.retainAll(videos.map((v) => v.id));
+    final count = _selected.length;
+    final enabled = count > 0 && !_busy;
+    final all = count == videos.length;
+    return Row(
+      children: [
+        IconButton(
+          tooltip: 'Close selection',
+          onPressed: _busy ? null : () => _entry?.remove(),
+          icon: const Icon(Icons.close),
+        ),
+        Expanded(
+          child: Text(
+            '$count selected',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (_busy)
+          const Padding(
+            padding: EdgeInsets.all(12),
+            child: Icon(Icons.hourglass_top, semanticLabel: "Waiting"),
+          )
+        else ...[
+          IconButton(
+            tooltip: all ? 'Clear selection' : 'Select all',
+            onPressed: () => setState(() {
+              if (all) {
+                _selected.clear();
+              } else {
+                _selected.addAll(videos.map((v) => v.id));
+              }
+            }),
+            icon: Icon(all ? Icons.deselect : Icons.select_all),
+          ),
+          IconButton(
+            tooltip: 'Add to collection',
+            icon: const Icon(Icons.bookmark_add_outlined),
+            onPressed: !enabled
+                ? null
+                : () => _run((ids) async {
+                    final name = await addSelectionToCollection(
+                      context,
+                      store,
+                      ids,
+                    );
+                    if (name != null) _message('Saved to "$name".');
+                    return name != null;
+                  }),
+          ),
+          IconButton(
+            tooltip: 'Share selected',
+            icon: const Icon(Icons.share_outlined),
+            onPressed: !enabled
+                ? null
+                : () => _run((ids) async {
+                    final ok = await actions.share(ids);
+                    if (!ok) _message('Could not share this selection.');
+                    return ok;
+                  }),
+          ),
+          IconButton(
+            tooltip: 'Delete selected',
+            icon: const Icon(Icons.delete_outline),
+            onPressed: !enabled
+                ? null
+                : () => _run((ids) async {
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: Text(
+                          'Delete ${ids.length} ${ids.length == 1 ? "video" : "videos"}?',
+                        ),
+                        content: const Text(
+                          'Permanently delete the selected videos from this device and remove them from all collections? This cannot be undone.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('Cancel'),
+                          ),
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('Delete'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed != true || !mounted) return false;
+                    final removed = await actions.delete(ids);
+                    _message('Deleted ${removed.length} of ${ids.length}.');
+                    return removed.length == ids.length;
+                  }),
+          ),
+        ],
+      ],
+    );
+  }
+}

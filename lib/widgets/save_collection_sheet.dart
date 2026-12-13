@@ -67,7 +67,7 @@ Future<void> showSaveToCollectionSheet(
                         context: sheetContext,
                         builder: (_) => _NewCollectionDialog(
                           collectionsStore: collectionsStore,
-                          videoId: asset.id,
+                          videoIds: [asset.id],
                         ),
                       );
                       if (created != null && sheetContext.mounted) {
@@ -140,14 +140,55 @@ Future<void> showSaveToCollectionSheet(
   );
 }
 
+Future<String?> addSelectionToCollection(
+  BuildContext context,
+  CollectionsStore store,
+  Set<String> ids,
+) {
+  return showModalBottomSheet<String>(
+    context: context,
+    builder: (context) => SafeArea(
+      child: ListView(
+        shrinkWrap: true,
+        children: [
+          ListTile(title: Text('Add ${ids.length} to collection')),
+          ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('New Collection'),
+            onTap: () async {
+              final name = await showDialog<String>(
+                context: context,
+                builder: (_) => _NewCollectionDialog(
+                  collectionsStore: store,
+                  videoIds: ids,
+                ),
+              );
+              if (name != null && context.mounted) Navigator.pop(context, name);
+            },
+          ),
+          for (final name in store.collectionNames)
+            ListTile(
+              leading: const Icon(Icons.bookmark_outline),
+              title: Text(name),
+              onTap: () async {
+                await store.addVideosToCollection(name, ids);
+                if (context.mounted) Navigator.pop(context, name);
+              },
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
 class _NewCollectionDialog extends StatefulWidget {
   const _NewCollectionDialog({
     required this.collectionsStore,
-    required this.videoId,
+    required this.videoIds,
   });
 
   final CollectionsStore collectionsStore;
-  final String videoId;
+  final Iterable<String> videoIds;
 
   @override
   State<_NewCollectionDialog> createState() => _NewCollectionDialogState();
@@ -179,9 +220,9 @@ class _NewCollectionDialogState extends State<_NewCollectionDialog> {
     setState(() => _submitting = true);
     final normalized = await widget.collectionsStore.createCollection(name);
     if (normalized != null) {
-      await widget.collectionsStore.addVideoToCollection(
+      await widget.collectionsStore.addVideosToCollection(
         normalized,
-        widget.videoId,
+        widget.videoIds,
       );
     }
     if (mounted) {
@@ -215,9 +256,7 @@ class _NewCollectionDialogState extends State<_NewCollectionDialog> {
         ),
         TextButton(
           onPressed: _submit,
-          style: TextButton.styleFrom(
-            foregroundColor: const Color(0xFFFF2C55),
-          ),
+          style: TextButton.styleFrom(foregroundColor: const Color(0xFFFF2C55)),
           child: const Text('Create & Save'),
         ),
       ],

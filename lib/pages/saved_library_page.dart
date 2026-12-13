@@ -4,7 +4,11 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
+import '../services/playback_store.dart';
+import '../widgets/video_selection.dart';
 import '../services/sort_store.dart';
+import '../services/video_index.dart';
+import '../services/thumbnail_cache.dart';
 import 'album_videos_page.dart';
 
 /// Saved tab displaying the default "Liked" album plus user-created
@@ -12,7 +16,10 @@ import 'album_videos_page.dart';
 class SavedLibraryPage extends StatelessWidget {
   const SavedLibraryPage({
     super.key,
+    this.playback,
+    this.batch,
     required this.allVideos,
+    this.catalog,
     required this.likesStore,
     required this.collectionsStore,
     required this.sortVideos,
@@ -25,6 +32,9 @@ class SavedLibraryPage extends StatelessWidget {
   });
 
   final List<AssetEntity> allVideos;
+  final ValueListenable<List<AssetEntity>>? catalog;
+  final PlaybackStore? playback;
+  final BatchActions? batch;
   final LikesStore likesStore;
   final CollectionsStore collectionsStore;
   final Future<List<AssetEntity>> Function(
@@ -80,41 +90,57 @@ class SavedLibraryPage extends StatelessWidget {
     required String title,
     required bool isLikedAlbum,
   }) {
+    AlbumVideosPage album(List<AssetEntity> videos) => AlbumVideosPage(
+      title: title,
+      playback: playback,
+      batch: batch,
+      isLikedAlbum: isLikedAlbum,
+      allVideos: videos,
+      likesStore: likesStore,
+      collectionsStore: collectionsStore,
+      sortVideos: sortVideos,
+      activeTabListenable: activeTabListenable,
+      tabIndex: tabIndex,
+      onOverlaysVisibilityChanged: onOverlaysVisibilityChanged,
+      onShareVideo: onShareVideo,
+      onRenameVideo: onRenameVideo,
+      onDeleteVideo: onDeleteVideo,
+    );
+    final source = catalog;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => AlbumVideosPage(
-          title: title,
-          isLikedAlbum: isLikedAlbum,
-          allVideos: allVideos,
-          likesStore: likesStore,
-          collectionsStore: collectionsStore,
-          sortVideos: sortVideos,
-          activeTabListenable: activeTabListenable,
-          tabIndex: tabIndex,
-          onOverlaysVisibilityChanged: onOverlaysVisibilityChanged,
-          onShareVideo: onShareVideo,
-          onRenameVideo: onRenameVideo,
-          onDeleteVideo: onDeleteVideo,
-        ),
+        builder: (_) => source == null
+            ? album(allVideos)
+            : ValueListenableBuilder<List<AssetEntity>>(
+                valueListenable: source,
+                builder: (_, videos, _) => album(videos),
+              ),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final active = activeTabListenable;
+    if (active == null) return _buildLibrary();
+    return ValueListenableBuilder<int>(
+      valueListenable: active,
+      builder: (_, tab, _) =>
+          tab == tabIndex ? _buildLibrary() : const SizedBox.shrink(),
+    );
+  }
+
+  Widget _buildLibrary() {
     return ListenableBuilder(
       listenable: Listenable.merge([likesStore, collectionsStore]),
       builder: (context, _) {
-        final likedVideos = allVideos
-            .where((video) => likesStore.isLiked(video.id))
-            .toList(growable: false);
+        final videoById = VideoIndex(allVideos);
+        final liked = videoById.likedSummary(likesStore.likedIds);
         final collectionNames = collectionsStore.collectionNames;
-        final videoById = <String, AssetEntity>{
-          for (final video in allVideos) video.id: video,
-        };
 
         return SafeArea(
           child: CustomScrollView(
+            key: const PageStorageKey('saved-library'),
             slivers: [
               SliverToBoxAdapter(
                 child: Padding(
@@ -152,51 +178,46 @@ class SavedLibraryPage extends StatelessWidget {
                     crossAxisSpacing: 12,
                     childAspectRatio: 0.85,
                   ),
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) {
-                      if (index == 0) {
-                        return _AlbumCard(
-                          title: 'Liked',
-                          videoCount: likedVideos.length,
-                          coverAsset: likedVideos.isNotEmpty
-                              ? likedVideos.first
-                              : null,
-                          fallbackIcon: Icons.favorite_rounded,
-                          fallbackColor: const Color(0xFFFF2C55),
-                          onTap: () => _openAlbum(
-                            context,
-                            title: 'Liked',
-                            isLikedAlbum: true,
-                          ),
-                        );
-                      }
-
-                      final name = collectionNames[index - 1];
-                      final ids = collectionsStore.videoIdsFor(name);
-                      final matchingVideos = ids
-                          .map((id) => videoById[id])
-                          .whereType<AssetEntity>()
-                          .toList(growable: false);
-
+                  delegate: SliverChildBuilderDelegate((context, index) {
+                    if (index == 0) {
                       return _AlbumCard(
-                        title: name,
-                        videoCount: matchingVideos.length,
-                        coverAsset: matchingVideos.isNotEmpty
-                            ? matchingVideos.first
-                            : null,
-                        fallbackIcon: Icons.bookmark_rounded,
-                        fallbackColor: const Color(0xFFFFC107),
+                        title: 'Liked',
+                        videoCount: liked.count,
+                        coverAsset: liked.cover,
+                        fallbackIcon: Icons.favorite_rounded,
+                        fallbackColor: const Color(0xFFFF2C55),
                         onTap: () => _openAlbum(
                           context,
-                          title: name,
-                          isLikedAlbum: false,
+                          title: 'Liked',
+                          isLikedAlbum: true,
                         ),
-                        onLongPress: () =>
-                            _confirmDeleteCollection(context, name),
                       );
-                    },
-                    childCount: 1 + collectionNames.length,
-                  ),
+                    }
+
+                    final name = collectionNames[index - 1];
+                    final ids = collectionsStore.videoIdsFor(name);
+                    final matchingVideos = ids
+                        .map((id) => videoById[id])
+                        .whereType<AssetEntity>()
+                        .toList(growable: false);
+
+                    return _AlbumCard(
+                      key: ValueKey(name),
+                      title: name,
+                      pinned: collectionsStore.isPinned(name),
+                      onPin: () => collectionsStore.togglePin(name),
+                      videoCount: matchingVideos.length,
+                      coverAsset: matchingVideos.isNotEmpty
+                          ? matchingVideos.first
+                          : null,
+                      fallbackIcon: Icons.bookmark_rounded,
+                      fallbackColor: const Color(0xFFFFC107),
+                      onTap: () =>
+                          _openAlbum(context, title: name, isLikedAlbum: false),
+                      onLongPress: () =>
+                          _confirmDeleteCollection(context, name),
+                    );
+                  }, childCount: 1 + collectionNames.length),
                 ),
               ),
             ],
@@ -209,6 +230,7 @@ class SavedLibraryPage extends StatelessWidget {
 
 class _AlbumCard extends StatefulWidget {
   const _AlbumCard({
+    super.key,
     required this.title,
     required this.videoCount,
     required this.coverAsset,
@@ -216,6 +238,8 @@ class _AlbumCard extends StatefulWidget {
     required this.fallbackColor,
     required this.onTap,
     this.onLongPress,
+    this.pinned = false,
+    this.onPin,
   });
 
   final String title;
@@ -225,6 +249,8 @@ class _AlbumCard extends StatefulWidget {
   final Color fallbackColor;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final bool pinned;
+  final VoidCallback? onPin;
 
   @override
   State<_AlbumCard> createState() => _AlbumCardState();
@@ -242,15 +268,18 @@ class _AlbumCardState extends State<_AlbumCard> {
   @override
   void didUpdateWidget(covariant _AlbumCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.coverAsset?.id != widget.coverAsset?.id) {
+    if (oldWidget.coverAsset?.id != widget.coverAsset?.id ||
+        oldWidget.coverAsset?.modifiedDateSecond !=
+            widget.coverAsset?.modifiedDateSecond) {
       _loadThumb();
     }
   }
 
   void _loadThumb() {
-    _thumbFuture = widget.coverAsset?.thumbnailDataWithSize(
-      const ThumbnailSize.square(400),
-    );
+    final asset = widget.coverAsset;
+    _thumbFuture = asset == null
+        ? null
+        : ThumbnailCache.shared.load(asset, 400);
   }
 
   @override
@@ -269,32 +298,59 @@ class _AlbumCardState extends State<_AlbumCard> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(
-              child: _thumbFuture == null
-                  ? Center(
-                      child: Icon(
-                        widget.fallbackIcon,
-                        size: 42,
-                        color: widget.fallbackColor.withValues(alpha: 0.85),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  _thumbFuture == null
+                      ? Center(
+                          child: Icon(
+                            widget.fallbackIcon,
+                            size: 42,
+                            color: widget.fallbackColor.withValues(alpha: 0.85),
+                          ),
+                        )
+                      : FutureBuilder<Uint8List?>(
+                          future: _thumbFuture,
+                          builder: (context, snapshot) {
+                            final bytes = snapshot.data;
+                            if (bytes == null) {
+                              return Center(
+                                child: Icon(
+                                  widget.fallbackIcon,
+                                  size: 42,
+                                  color: widget.fallbackColor.withValues(
+                                    alpha: 0.85,
+                                  ),
+                                ),
+                              );
+                            }
+                            return Image.memory(bytes, fit: BoxFit.cover);
+                          },
+                        ),
+                  if (widget.onPin != null)
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: IconButton(
+                        tooltip: widget.pinned
+                            ? 'Unpin collection'
+                            : 'Pin collection',
+                        onPressed: widget.onPin,
+                        style: IconButton.styleFrom(
+                          backgroundColor: Colors.black54,
+                        ),
+                        icon: Icon(
+                          widget.pinned
+                              ? Icons.push_pin
+                              : Icons.push_pin_outlined,
+                          color: widget.pinned
+                              ? const Color(0xFFFFC107)
+                              : Colors.white,
+                        ),
                       ),
-                    )
-                  : FutureBuilder<Uint8List?>(
-                      future: _thumbFuture,
-                      builder: (context, snapshot) {
-                        final bytes = snapshot.data;
-                        if (bytes == null) {
-                          return Center(
-                            child: Icon(
-                              widget.fallbackIcon,
-                              size: 42,
-                              color: widget.fallbackColor.withValues(
-                                alpha: 0.85,
-                              ),
-                            ),
-                          );
-                        }
-                        return Image.memory(bytes, fit: BoxFit.cover);
-                      },
                     ),
+                ],
+              ),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
@@ -314,10 +370,7 @@ class _AlbumCardState extends State<_AlbumCard> {
                   const SizedBox(height: 2),
                   Text(
                     '${widget.videoCount} ${widget.videoCount == 1 ? 'video' : 'videos'}',
-                    style: const TextStyle(
-                      color: Colors.white54,
-                      fontSize: 12,
-                    ),
+                    style: const TextStyle(color: Colors.white54, fontSize: 12),
                   ),
                 ],
               ),

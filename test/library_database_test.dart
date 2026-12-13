@@ -1,0 +1,211 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:tiktok_video_gallery/services/playback_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:tiktok_video_gallery/services/catalog_source.dart';
+import 'package:tiktok_video_gallery/services/collections_store.dart';
+import 'package:tiktok_video_gallery/services/library_database.dart';
+import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/sort_store.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  late Database db;
+  late Directory directory;
+  Future<Database> open() => openLibraryDatabase(
+    factory: databaseFactoryFfi,
+    path: '${directory.path}/library.db',
+  );
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({
+      'liked_video_ids': ['1', '2'],
+      'saved_video_collections': '{"Trips":["2","1","1"],"Empty":[]}',
+    });
+    directory = await Directory.systemTemp.createTemp('reel-test');
+    db = await open();
+  });
+  tearDown(() async {
+    await db.close();
+    await directory.delete(recursive: true);
+  });
+  test(
+    'legacy import runs once and SQLite preserves membership edits',
+    () async {
+      final likes = LikesStore();
+      final albums = CollectionsStore();
+      await likes.load(database: db);
+      await albums.load(database: db);
+      expect(likes.likedIds, {'1', '2'});
+      expect(albums.videoIdsFor('Trips'), ['2', '1']);
+      expect(albums.collectionNames, ['Trips', 'Empty']);
+      await likes.remove('1');
+      await likes.like('3');
+      await albums.addVideoToCollection('New', '2');
+      await albums.deleteCollection('Trips');
+      await albums.addVideoToCollection('New', '4');
+      await albums.removeVideoEverywhere('2');
+      await db.close();
+      db = await open();
+      await likes.load(database: db);
+      await albums.load(database: db);
+      expect(likes.likedIds, {'2', '3'});
+      expect(albums.collectionNames, ['Empty', 'New']);
+      expect(albums.videoIdsFor('New'), ['4']);
+      expect(await db.query('members'), [
+        {'album': 'New', 'id': '4'},
+      ]);
+    },
+  );
+  test(
+    'cache reuses a snapshot, reconciles changes and rebuilds after a reset',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var revision = 'primary:v1:8';
+      final calls = <String>[];
+      Map<String, Object?> row(String id) => {
+        'id': id,
+        'title': 'clip$id',
+        'duration': 1,
+        'width': 2,
+        'height': 3,
+        'bytes': 4,
+        'created': int.parse(id),
+        'modified': 0,
+      };
+      messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'catalogRevision':
+            return revision;
+          case 'catalogPage':
+            return [row('2'), row('1')];
+          case 'catalogDelta':
+            expect(call.arguments, 8);
+            return [
+              row('3'),
+              {...row('2'), 'title': 'updated'},
+            ];
+          case 'videoIds':
+            return ['2', '3'];
+          case 'closeCatalog':
+            return null;
+          default:
+            fail('unexpected method');
+        }
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      Future<List<Object?>> titles() => CatalogSource()
+          .pages(VideoSortOrder.date, database: db)
+          .expand((page) => page.map((r) => r['title']))
+          .toList();
+      expect(await titles(), ['clip2', 'clip1']);
+      calls.clear();
+      expect(await titles(), ['clip2', 'clip1']);
+      expect(calls, ['catalogRevision']);
+      revision = 'primary:v1:11';
+      expect(await titles(), ['clip3', 'updated']);
+      expect(calls, contains('videoIds'));
+      revision = 'primary:v2:14';
+      expect(await titles(), ['clip2', 'clip1']);
+      expect(calls, contains('catalogPage'));
+    },
+  );
+  test('upgrade v1 preserves albums and likes, pins and batched edits survive reopening', () async {
+    await db.close();
+    final path = '${directory.path}/library.db';
+    await databaseFactoryFfi.deleteDatabase(path);
+    db = await databaseFactoryFfi.openDatabase(
+      path,
+      options: OpenDatabaseOptions(
+        version: 1,
+        onCreate: (db, _) async {
+          await db.execute('CREATE TABLE albums (name TEXT PRIMARY KEY)');
+          await db.execute('CREATE TABLE likes (id TEXT PRIMARY KEY)');
+          await db.execute(
+            'CREATE TABLE members (album TEXT, id TEXT, PRIMARY KEY (album, id))',
+          );
+          await db.insert('albums', {'name': 'Original'});
+          await db.insert('members', {'album': 'Original', 'id': '3'});
+          await db.insert('likes', {'id': '3'});
+        },
+      ),
+    );
+    await db.close();
+    db = await open();
+    final albums = CollectionsStore();
+    final likes = LikesStore();
+    await albums.load(database: db);
+    await likes.load(database: db);
+    expect(likes.likedIds, {'3'});
+    expect(albums.videoIdsFor('Original'), ['3']);
+    await albums.addVideosToCollection('New', ['3', '4', '3', '5']);
+    await albums.togglePin('New');
+    await albums.removeVideosEverywhere({'4', '5'});
+    await likes.removeMany({'3', '4'});
+    await db.close();
+    db = await open();
+    await albums.load(database: db);
+    await likes.load(database: db);
+    expect(likes.likedIds, isEmpty);
+    expect(albums.collectionNames, ['New', 'Original']);
+    expect(albums.isPinned('New'), isTrue);
+    expect(albums.videoIdsFor('New'), ['3']);
+    await albums.togglePin('New');
+    expect(albums.collectionNames, ['Original', 'New']);
+  });
+
+  test(
+    'watch order, checkpoints, preferences and exact folder filtering persist',
+    () async {
+      final store = PlaybackStore();
+      await store.load(db);
+      await store.record('1', const Duration(seconds: 1), started: true);
+      await store.record('2', const Duration(seconds: 2), started: true);
+      await store.record('1', const Duration(seconds: 5), started: true);
+      await store.record('1', const Duration(seconds: 11));
+      await store.record('2', const Duration(seconds: 99));
+      await store.setSpeed(3);
+      await store.setEdgeSeek(false);
+      await store.setContinueWatching(false);
+      await store.setHidden({'DCIM/Camera'});
+      await db.close();
+      db = await open();
+      final restored = PlaybackStore();
+      await restored.load(db);
+      expect(restored.recent, ['1', '2']);
+      expect(restored.position('1'), const Duration(seconds: 11));
+      expect(restored.position('2'), const Duration(seconds: 2));
+      expect(restored.speed, 3);
+      expect(restored.edgeSeek, isFalse);
+      expect(restored.continueWatching, isFalse);
+      final videos = [
+        for (final path in ['DCIM/Camera/', 'Movies/Camera/', 'DCIM/Camera 2/'])
+          AssetEntity(
+            id: path,
+            typeInt: 2,
+            width: 1,
+            height: 1,
+            relativePath: path,
+          ),
+      ];
+      expect(restored.forFeed(videos), videos.skip(1));
+      expect(restored.forFeed(videos), same(restored.forFeed(videos)));
+      await restored.setHidden({});
+      expect(restored.forFeed(videos), videos);
+      await restored.forget({'1'});
+      await restored.record('1', const Duration(seconds: 12));
+      expect(restored.latest, '2');
+      await restored.clearHistory();
+      await restored.load(db);
+      expect(restored.recent, isEmpty);
+      expect(restored.latest, isNull);
+    },
+  );
+}

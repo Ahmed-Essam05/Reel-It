@@ -2,11 +2,15 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tiktok_video_gallery/pages/album_videos_page.dart';
 import 'package:tiktok_video_gallery/pages/home_page.dart';
+import 'package:tiktok_video_gallery/pages/settings_page.dart';
+import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/pages/permission_gate_page.dart';
 import 'package:tiktok_video_gallery/pages/saved_library_page.dart';
 import 'package:tiktok_video_gallery/pages/video_feed_page.dart';
@@ -15,6 +19,8 @@ import 'package:tiktok_video_gallery/services/likes_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/services/video_library_service.dart';
 import 'package:tiktok_video_gallery/widgets/video_feed_item.dart';
+import 'package:tiktok_video_gallery/widgets/video_grid_tile.dart';
+import 'package:tiktok_video_gallery/widgets/video_selection.dart';
 
 void main() {
   test('LikesStore persists liked video IDs offline', () async {
@@ -85,46 +91,49 @@ void main() {
     expect(reloadedAgain.sortOrder, VideoSortOrder.size);
   });
 
-  test('VideoLibraryService.sortVideos sorts by date, name, size, and random', () async {
-    final service = VideoLibraryService();
-    final videos = <AssetEntity>[
-      _FakeVideoAsset(
-        id: '1',
-        title: 'charlie.mp4',
-        createDateSecond: 100,
-        bytes: 500,
-      ),
-      _FakeVideoAsset(
-        id: '2',
-        title: 'alpha.mp4',
-        createDateSecond: 300,
-        bytes: 200,
-      ),
-      _FakeVideoAsset(
-        id: '3',
-        title: 'bravo.mp4',
-        createDateSecond: 200,
-        bytes: 900,
-      ),
-    ];
+  test(
+    'VideoLibraryService.sortVideos sorts by date, name, size, and random',
+    () async {
+      final service = VideoLibraryService();
+      final videos = <AssetEntity>[
+        _FakeVideoAsset(
+          id: '1',
+          title: 'charlie.mp4',
+          createDateSecond: 100,
+          bytes: 500,
+        ),
+        _FakeVideoAsset(
+          id: '2',
+          title: 'alpha.mp4',
+          createDateSecond: 300,
+          bytes: 200,
+        ),
+        _FakeVideoAsset(
+          id: '3',
+          title: 'bravo.mp4',
+          createDateSecond: 200,
+          bytes: 900,
+        ),
+      ];
 
-    final byDate = await service.sortVideos(videos, VideoSortOrder.date);
-    expect(byDate.map((v) => v.id).toList(), ['2', '3', '1']);
+      final byDate = await service.sortVideos(videos, VideoSortOrder.date);
+      expect(byDate.map((v) => v.id).toList(), ['2', '3', '1']);
 
-    final byName = await service.sortVideos(videos, VideoSortOrder.name);
-    expect(byName.map((v) => v.id).toList(), ['2', '3', '1']);
+      final byName = await service.sortVideos(videos, VideoSortOrder.name);
+      expect(byName.map((v) => v.id).toList(), ['2', '3', '1']);
 
-    final bySize = await service.sortVideos(videos, VideoSortOrder.size);
-    expect(bySize.map((v) => v.id).toList(), ['3', '1', '2']);
+      final bySize = await service.sortVideos(videos, VideoSortOrder.size);
+      expect(bySize.map((v) => v.id).toList(), ['3', '1', '2']);
 
-    final byRandom = await service.sortVideos(
-      videos,
-      VideoSortOrder.random,
-      random: Random(42),
-    );
-    expect(byRandom.length, 3);
-    expect(byRandom.map((v) => v.id).toSet(), {'1', '2', '3'});
-  });
+      final byRandom = await service.sortVideos(
+        videos,
+        VideoSortOrder.random,
+        random: Random(42),
+      );
+      expect(byRandom.length, 3);
+      expect(byRandom.map((v) => v.id).toSet(), {'1', '2', '3'});
+    },
+  );
 
   testWidgets('VideoFeedPage sort button opens sheet and updates sort order', (
     WidgetTester tester,
@@ -224,46 +233,47 @@ void main() {
     expect(find.text('2.0 KB'), findsOneWidget);
   });
 
-  testWidgets('VideoFeedPage hides overlays after inactivity and restores on tap', (
-    WidgetTester tester,
-  ) async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-    final likesStore = LikesStore();
-    await likesStore.load();
+  testWidgets(
+    'VideoFeedPage hides overlays after inactivity and restores on tap',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final likesStore = LikesStore();
+      await likesStore.load();
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: VideoFeedPage(
-            videos: <AssetEntity>[
-              _FakeVideoAsset(
-                id: '1',
-                title: 'auto_hide.mp4',
-                createDateSecond: 100,
-                bytes: 100,
-              ),
-            ],
-            likesStore: likesStore,
-            inactivityHideDuration: const Duration(seconds: 5),
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: <AssetEntity>[
+                _FakeVideoAsset(
+                  id: '1',
+                  title: 'auto_hide.mp4',
+                  createDateSecond: 100,
+                  bytes: 100,
+                ),
+              ],
+              likesStore: likesStore,
+              inactivityHideDuration: const Duration(seconds: 5),
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    AnimatedOpacity overlayOpacity() => tester
-        .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
-        .first;
-    expect(overlayOpacity().opacity, 1.0);
+      AnimatedOpacity overlayOpacity() => tester
+          .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
+          .first;
+      expect(overlayOpacity().opacity, 1.0);
 
-    await tester.pump(const Duration(seconds: 5));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(overlayOpacity().opacity, 0.0);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(overlayOpacity().opacity, 0.0);
 
-    await tester.tap(find.byType(VideoFeedPage));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(overlayOpacity().opacity, 1.0);
-  });
+      await tester.tap(find.byType(VideoFeedPage));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(overlayOpacity().opacity, 1.0);
+    },
+  );
 
   testWidgets('HomePage shows videos and long-press action menu', (
     WidgetTester tester,
@@ -307,28 +317,31 @@ void main() {
     expect(find.text('Delete'), findsOneWidget);
   });
 
-  test('CollectionsStore persists custom collections and excludes Liked', () async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
+  test(
+    'CollectionsStore persists custom collections and excludes Liked',
+    () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
 
-    final store = CollectionsStore();
-    await store.load();
-    expect(store.collectionNames, isEmpty);
+      final store = CollectionsStore();
+      await store.load();
+      expect(store.collectionNames, isEmpty);
 
-    expect(await store.createCollection('Liked'), isNull);
-    expect(await store.createCollection('liked'), isNull);
-    expect(await store.createCollection('  '), isNull);
+      expect(await store.createCollection('Liked'), isNull);
+      expect(await store.createCollection('liked'), isNull);
+      expect(await store.createCollection('  '), isNull);
 
-    final created = await store.createCollection('Funny Clips');
-    expect(created, 'Funny Clips');
-    await store.addVideoToCollection('Funny Clips', 'video_1');
-    expect(store.isSavedInAnyCollection('video_1'), isTrue);
-    expect(store.videoIdsFor('Funny Clips'), ['video_1']);
+      final created = await store.createCollection('Funny Clips');
+      expect(created, 'Funny Clips');
+      await store.addVideoToCollection('Funny Clips', 'video_1');
+      expect(store.isSavedInAnyCollection('video_1'), isTrue);
+      expect(store.videoIdsFor('Funny Clips'), ['video_1']);
 
-    final reloaded = CollectionsStore();
-    await reloaded.load();
-    expect(reloaded.collectionNames, ['Funny Clips']);
-    expect(reloaded.isVideoInCollection('Funny Clips', 'video_1'), isTrue);
-  });
+      final reloaded = CollectionsStore();
+      await reloaded.load();
+      expect(reloaded.collectionNames, ['Funny Clips']);
+      expect(reloaded.isVideoInCollection('Funny Clips', 'video_1'), isTrue);
+    },
+  );
 
   testWidgets('Tapping pause icon on VideoFeedItem triggers resume/toggle', (
     WidgetTester tester,
@@ -358,187 +371,245 @@ void main() {
       ),
     );
 
-    await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
+    await tester.tap(
+      find.byIcon(Icons.play_arrow_rounded),
+      warnIfMissed: false,
+    );
     await tester.pump(const Duration(milliseconds: 350));
     expect(toggled, isTrue);
   });
 
-  testWidgets('VideoFeedPage has top-left Sound, Save sheet, and SavedLibraryPage has Liked album with sort', (
-    WidgetTester tester,
-  ) async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-    final likesStore = LikesStore();
-    await likesStore.load();
-    await likesStore.like('1');
+  testWidgets(
+    'VideoFeedPage has top-left Sound, Save sheet, and SavedLibraryPage has Liked album with sort',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final likesStore = LikesStore();
+      await likesStore.load();
+      await likesStore.like('1');
 
-    final collectionsStore = CollectionsStore();
-    await collectionsStore.load();
-    await collectionsStore.createCollection('Favorites');
+      final collectionsStore = CollectionsStore();
+      await collectionsStore.load();
+      await collectionsStore.createCollection('Favorites');
 
-    final videos = <AssetEntity>[
-      _FakeVideoAsset(
-        id: '1',
-        title: 'clip1.mp4',
-        createDateSecond: 200,
-        bytes: 500,
-      ),
-    ];
+      final videos = <AssetEntity>[
+        _FakeVideoAsset(
+          id: '1',
+          title: 'clip1.mp4',
+          createDateSecond: 200,
+          bytes: 500,
+        ),
+      ];
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: VideoFeedPage(
-            videos: videos,
-            likesStore: likesStore,
-            collectionsStore: collectionsStore,
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: videos,
+              likesStore: likesStore,
+              collectionsStore: collectionsStore,
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    // Sound icon is top-left (left < 100, top < 100)
-    final soundPos = tester.getTopLeft(find.byIcon(Icons.volume_up_rounded));
-    expect(soundPos.dx, lessThan(100));
-    expect(soundPos.dy, lessThan(100));
+      // Sound icon is top-left (left < 100, top < 100)
+      final soundPos = tester.getTopLeft(find.byIcon(Icons.volume_up_rounded));
+      expect(soundPos.dx, lessThan(100));
+      expect(soundPos.dy, lessThan(100));
 
-    // Save icon opens collection picker excluding "Liked"
-    await tester.tap(find.text('Save'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+      // Save icon opens collection picker excluding "Liked"
+      await tester.tap(find.text('Save'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('Save to Collection'), findsOneWidget);
-    expect(find.text('New Collection'), findsOneWidget);
-    expect(find.text('Favorites'), findsOneWidget);
-    expect(find.text('Liked'), findsOneWidget); // Only the feed's Like button, not in collection list
-    await tester.tap(find.text('Favorites'));
-    await tester.pump();
-    expect(collectionsStore.isVideoInCollection('Favorites', '1'), isTrue);
+      expect(find.text('Save to Collection'), findsOneWidget);
+      expect(find.text('New Collection'), findsOneWidget);
+      expect(find.text('Favorites'), findsOneWidget);
+      expect(
+        find.text('Liked'),
+        findsOneWidget,
+      ); // Only the feed's Like button, not in collection list
+      await tester.tap(find.text('Favorites'));
+      await tester.pump();
+      expect(collectionsStore.isVideoInCollection('Favorites', '1'), isTrue);
 
-    Navigator.of(tester.element(find.text('Save to Collection'))).pop();
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+      Navigator.of(tester.element(find.text('Save to Collection'))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-    // SavedLibraryPage shows Liked album + Favorites, and Liked album has Sort
-    final service = VideoLibraryService();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SavedLibraryPage(
-            allVideos: videos,
-            likesStore: likesStore,
-            collectionsStore: collectionsStore,
-            sortVideos: service.sortVideos,
+      // SavedLibraryPage shows Liked album + Favorites, and Liked album has Sort
+      final service = VideoLibraryService();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SavedLibraryPage(
+              allVideos: videos,
+              likesStore: likesStore,
+              collectionsStore: collectionsStore,
+              sortVideos: service.sortVideos,
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    expect(find.text('Saved'), findsOneWidget);
-    expect(find.text('1 collection'), findsOneWidget);
-    expect(find.text('100% Offline • Albums & Collections'), findsNothing);
-    expect(find.text('Liked'), findsAtLeastNWidgets(1));
-    expect(find.text('Favorites'), findsOneWidget);
+      expect(find.text('Saved'), findsOneWidget);
+      expect(find.text('1 collection'), findsOneWidget);
+      expect(find.text('100% Offline • Albums & Collections'), findsNothing);
+      expect(find.text('Liked'), findsAtLeastNWidgets(1));
+      expect(find.text('Favorites'), findsOneWidget);
 
-    await tester.tap(find.text('Liked').last);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Liked').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.byType(ActionChip), findsOneWidget);
-  });
+      expect(find.byType(ActionChip), findsOneWidget);
+    },
+  );
 
-  testWidgets('Creating a new collection via Save sheet succeeds without controller error', (
-    WidgetTester tester,
-  ) async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-    final likesStore = LikesStore();
-    await likesStore.load();
+  testWidgets(
+    'Creating a new collection via Save sheet succeeds without controller error',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final likesStore = LikesStore();
+      await likesStore.load();
 
-    final collectionsStore = CollectionsStore();
-    await collectionsStore.load();
+      final collectionsStore = CollectionsStore();
+      await collectionsStore.load();
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: VideoFeedPage(
-            videos: <AssetEntity>[
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: <AssetEntity>[
+                _FakeVideoAsset(
+                  id: 'vid_1',
+                  title: 'clip.mp4',
+                  createDateSecond: 100,
+                  bytes: 200,
+                ),
+              ],
+              likesStore: likesStore,
+              collectionsStore: collectionsStore,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Save'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.text('New Collection'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.enterText(find.byType(TextField), 'Travel');
+      await tester.tap(find.text('Create & Save'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(collectionsStore.collectionNames, ['Travel']);
+      expect(collectionsStore.isVideoInCollection('Travel', 'vid_1'), isTrue);
+      expect(find.text('Save to Collection'), findsNothing);
+    },
+  );
+
+  testWidgets('an open album feed reflects the renamed video', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final likes = LikesStore();
+    await likes.load();
+    await likes.like('clip');
+    final collections = CollectionsStore();
+
+    Future<void> show(String title) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AlbumVideosPage(
+            title: 'Liked',
+            isLikedAlbum: true,
+            allVideos: [
               _FakeVideoAsset(
-                id: 'vid_1',
-                title: 'clip.mp4',
+                id: 'clip',
+                title: title,
                 createDateSecond: 100,
                 bytes: 200,
               ),
             ],
-            likesStore: likesStore,
-            collectionsStore: collectionsStore,
+            likesStore: likes,
+            collectionsStore: collections,
+            sortVideos: (videos, _) async => videos,
           ),
         ),
-      ),
-    );
+      );
+      await tester.pumpAndSettle();
+    }
 
-    await tester.tap(find.text('Save'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-
-    await tester.tap(find.text('New Collection'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-
-    await tester.enterText(find.byType(TextField), 'Travel');
-    await tester.tap(find.text('Create & Save'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-
-    expect(collectionsStore.collectionNames, ['Travel']);
-    expect(collectionsStore.isVideoInCollection('Travel', 'vid_1'), isTrue);
-    expect(find.text('Save to Collection'), findsNothing);
+    await show('original.mp4');
+    await tester.tap(find.byType(VideoGridTile));
+    await tester.pumpAndSettle();
+    expect(find.text('original.mp4'), findsOneWidget);
+    await show('رحلة القاهرة.mp4');
+    expect(find.text('رحلة القاهرة.mp4'), findsOneWidget);
+    expect(find.text('original.mp4'), findsNothing);
   });
 
-  testWidgets('Video Info sheet Rename option invokes onRenameVideo', (
-    WidgetTester tester,
-  ) async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-    final likesStore = LikesStore();
-    await likesStore.load();
+  testWidgets(
+    'Rename sends Arabic text with the original extension to Android',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final likesStore = LikesStore();
+      await likesStore.load();
 
-    String? renamedValue;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: VideoFeedPage(
-            videos: <AssetEntity>[
-              _FakeVideoAsset(
-                id: 'vid_1',
-                title: 'old_name.mp4',
-                createDateSecond: 100,
-                bytes: 200,
-              ),
-            ],
-            likesStore: likesStore,
-            onRenameVideo: (asset, newName) async {
-              renamedValue = newName;
-              return true;
-            },
+      const channel = MethodChannel(
+        'com.example.tiktok_video_gallery/media_actions',
+      );
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? renamedValue;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'renameVideo');
+        renamedValue = (call.arguments as Map)['newName'] as String;
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: <AssetEntity>[
+                _FakeVideoAsset(
+                  id: 'vid_1',
+                  title: 'old_name.mp4',
+                  createDateSecond: 100,
+                  bytes: 200,
+                ),
+              ],
+              likesStore: likesStore,
+              onRenameVideo: VideoLibraryService().renameVideo,
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    await tester.tap(find.text('Info'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Info'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('Rename'), findsOneWidget);
-    await tester.tap(find.text('Rename'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Rename'), findsOneWidget);
+      await tester.tap(find.text('Rename'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-    await tester.enterText(find.byType(TextField), 'new_name');
-    await tester.tap(find.text('Save').last);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+      final field = find.byType(TextField);
+      await tester.enterText(field, 'رحلة.القاهرة ١');
+      await tester.pump();
+      expect(tester.widget<TextField>(field).textDirection, TextDirection.rtl);
+      await tester.tap(find.text('Save').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
 
-    expect(renamedValue, 'new_name');
-  });
+      expect(renamedValue, 'رحلة.القاهرة ١.mp4');
+    },
+  );
 
   testWidgets('HomePage searches by name and filters by date', (
     WidgetTester tester,
@@ -582,12 +653,16 @@ void main() {
 
     expect(find.text('2 videos on device'), findsOneWidget);
 
+    await tester.enterText(find.byType(TextField), 'party');
+    await tester.pump(const Duration(milliseconds: 120));
     await tester.enterText(find.byType(TextField), 'beach');
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('2 videos on device'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 80));
     expect(find.text('1 of 2 videos'), findsOneWidget);
 
     await tester.enterText(find.byType(TextField), 'nonexistent');
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('No matching videos'), findsOneWidget);
 
     await tester.tap(find.text('Clear Filters'));
@@ -605,51 +680,305 @@ void main() {
     expect(find.text('Today'), findsOneWidget);
   });
 
-  testWidgets('VideoFeedPage does not hide overlays while pointer is held/moving', (
-    WidgetTester tester,
-  ) async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-    final likesStore = LikesStore();
-    await likesStore.load();
+  testWidgets(
+    'VideoFeedPage does not hide overlays while pointer is held/moving',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final likesStore = LikesStore();
+      await likesStore.load();
 
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: <AssetEntity>[
+                _FakeVideoAsset(
+                  id: '1',
+                  title: 'scrub_hold.mp4',
+                  createDateSecond: 100,
+                  bytes: 100,
+                ),
+              ],
+              likesStore: likesStore,
+              inactivityHideDuration: const Duration(seconds: 5),
+            ),
+          ),
+        ),
+      );
+
+      AnimatedOpacity overlayOpacity() => tester
+          .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
+          .first;
+      expect(overlayOpacity().opacity, 1.0);
+
+      final gesture = await tester.startGesture(const Offset(100, 500));
+      await tester.pump(const Duration(seconds: 3));
+      await gesture.moveBy(const Offset(50, 0));
+      await tester.pump(const Duration(seconds: 3));
+
+      // Still touching/moving after 6 seconds total -> overlays remain visible
+      expect(overlayOpacity().opacity, 1.0);
+
+      // Release pointer, then wait 5 seconds of true idleness -> overlays hide
+      await gesture.up();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(overlayOpacity().opacity, 0.0);
+    },
+  );
+  testWidgets(
+    'multi-select saves, shares, cancels and handles partial deletion',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final collections = CollectionsStore();
+      await collections.load();
+      await collections.addVideoToCollection('Trips', '1');
+      final videos = [
+        for (final id in ['1', '2', '3'])
+          _FakeVideoAsset(
+            id: id,
+            title: '$id.mp4',
+            createDateSecond: 1,
+            bytes: 1,
+          ),
+      ];
+      final likes = LikesStore();
+      final shared = <String>{};
+      final deleted = <String>{};
+      late StateSetter update;
+      final batch = BatchActions(
+        share: (ids) async {
+          shared.addAll(ids);
+          return true;
+        },
+        delete: (ids) async {
+          deleted.addAll(ids);
+          update(() => videos.removeWhere((video) => video.id == '1'));
+          return {'1'};
+        },
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                update = setState;
+                return HomePage(
+                  videos: videos,
+                  likesStore: likes,
+                  collectionsStore: collections,
+                  sortOrder: VideoSortOrder.date,
+                  onSelectSortOrder: (_) async {},
+                  batch: batch,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      await tap(find.byTooltip('Select videos'));
+      await tap(find.byType(VideoGridTile).first);
+      await tap(find.byType(VideoGridTile).at(1));
+      expect(find.text('2 selected'), findsOneWidget);
+      await tap(find.byTooltip('Add to collection'));
+      await tap(find.text('Trips'));
+      expect(collections.videoIdsFor('Trips'), ['1', '2']);
+      await tap(find.byTooltip('Select videos'));
+      await tap(find.byTooltip('Select all'));
+      await tap(find.byTooltip('Share selected'));
+      expect(shared, {'1', '2', '3'});
+      await tap(find.byTooltip('Select videos'));
+      await tap(find.byTooltip('Select all'));
+      await tap(find.byTooltip('Delete selected'));
+      await tap(find.text('Cancel'));
+      expect(deleted, isEmpty);
+      expect(find.text('3 selected'), findsOneWidget);
+      await tap(find.byTooltip('Delete selected'));
+      await tap(find.text('Delete'));
+      expect(deleted, {'1', '2', '3'});
+      expect(find.text('2 selected'), findsOneWidget);
+      await tap(find.byTooltip('Close selection'));
+      expect(find.byTooltip('Select videos'), findsOneWidget);
+    },
+  );
+
+  testWidgets('pin button moves a collection under Liked and unpins it', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final store = CollectionsStore();
+    await store.load();
+    await store.createCollection('First');
+    await store.createCollection('Second');
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: VideoFeedPage(
-            videos: <AssetEntity>[
-              _FakeVideoAsset(
-                id: '1',
-                title: 'scrub_hold.mp4',
-                createDateSecond: 100,
-                bytes: 100,
-              ),
-            ],
-            likesStore: likesStore,
-            inactivityHideDuration: const Duration(seconds: 5),
+          body: SavedLibraryPage(
+            allVideos: const [],
+            likesStore: LikesStore(),
+            collectionsStore: store,
+            sortVideos: VideoLibraryService().sortVideos,
           ),
         ),
       ),
     );
-
-    AnimatedOpacity overlayOpacity() => tester
-        .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
-        .first;
-    expect(overlayOpacity().opacity, 1.0);
-
-    final gesture = await tester.startGesture(const Offset(100, 500));
-    await tester.pump(const Duration(seconds: 3));
-    await gesture.moveBy(const Offset(50, 0));
-    await tester.pump(const Duration(seconds: 3));
-
-    // Still touching/moving after 6 seconds total -> overlays remain visible
-    expect(overlayOpacity().opacity, 1.0);
-
-    // Release pointer, then wait 5 seconds of true idleness -> overlays hide
-    await gesture.up();
-    await tester.pump(const Duration(seconds: 5));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(overlayOpacity().opacity, 0.0);
+    final target = find.byKey(const ValueKey('Second'));
+    final pin = find.descendant(
+      of: target,
+      matching: find.byTooltip('Pin collection'),
+    );
+    await tester.ensureVisible(pin);
+    await tester.pumpAndSettle();
+    await tester.tap(pin);
+    await tester.pumpAndSettle();
+    expect(store.collectionNames, ['Second', 'First']);
+    await tester.ensureVisible(find.byTooltip('Unpin collection'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Unpin collection'));
+    await tester.pumpAndSettle();
+    expect(store.collectionNames, ['First', 'Second']);
   });
+  testWidgets(
+    'settings applies speed, edge seek and feed-only folder selection',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final store = PlaybackStore();
+      await store.loadPreferences();
+      final catalog = ValueNotifier<List<AssetEntity>>([
+        for (final path in ['DCIM/Camera/', 'Download/'])
+          _FakeVideoAsset(
+            id: path,
+            title: 'a.mp4',
+            createDateSecond: 1,
+            bytes: 1,
+            relativePath: path,
+          ),
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsPage(store: store, catalog: catalog),
+        ),
+      );
+      Future<void> tap(String text) async {
+        await tester.tap(find.text(text));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('Playback speed');
+      for (final label in ['0.5×', '1×', '1.5×', '2×', '3×']) {
+        expect(find.text(label), findsWidgets);
+      }
+      await tap('3×');
+      await tap('Double-tap to seek');
+      await tap('Hidden folders');
+      await tap('DCIM/Camera');
+      await tap('Apply');
+      expect(store.speed, 3);
+      expect(store.edgeSeek, isFalse);
+      expect(store.forFeed(catalog.value).single.id, 'Download/');
+      expect(catalog.value.length, 2);
+      expect(find.text('1 hidden from the Feed tab'), findsOneWidget);
+    },
+  );
+  testWidgets(
+    'Home resumes the latest video and history shows accessible videos in watch order',
+    (tester) async {
+      final store = _RecentPlayback();
+      final videos = [
+        for (final id in ['1', '2', '3'])
+          _FakeVideoAsset(
+            id: id,
+            title: 'clip$id.mp4',
+            createDateSecond: 1,
+            bytes: 1,
+          ),
+      ];
+      final likes = LikesStore();
+      final collections = CollectionsStore();
+      final batch = BatchActions(
+        share: (_) async => true,
+        delete: (_) async => {},
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HomePage(
+              videos: videos,
+              likesStore: likes,
+              playback: store,
+              batch: batch,
+              collectionsStore: collections,
+              sortOrder: VideoSortOrder.date,
+              onSelectSortOrder: (_) async {},
+            ),
+          ),
+        ),
+      );
+      expect(find.text('clip3.mp4'), findsOneWidget);
+      expect(find.text('1:35'), findsOneWidget);
+      await tester.tap(find.text('Continue watching'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(
+        tester.widget<VideoFeedPage>(find.byType(VideoFeedPage)).initialIndex,
+        2,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AlbumVideosPage(
+            title: 'Watch history',
+            isHistory: true,
+            isLikedAlbum: false,
+            allVideos: videos,
+            playback: store,
+            batch: batch,
+            collectionsStore: collections,
+            likesStore: likes,
+            sortVideos: VideoLibraryService().sortVideos,
+          ),
+        ),
+      );
+      expect(
+        tester
+            .widgetList<VideoGridTile>(find.byType(VideoGridTile))
+            .map((tile) => tile.asset.id),
+        ['3', '1'],
+      );
+      await tester.tap(find.byTooltip('Select videos'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Select all'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 selected'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close selection'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Clear history'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Clear'));
+      await tester.pumpAndSettle();
+      expect(find.text('No watch history yet'), findsOneWidget);
+      expect(videos.length, 3);
+    },
+  );
+}
+
+class _RecentPlayback extends PlaybackStore {
+  @override
+  final List<String> recent = ['3', 'missing', '1'];
+  @override
+  String? get latest => recent.isEmpty ? null : recent.first;
+  @override
+  Duration position(String id) => const Duration(seconds: 95);
+  @override
+  Future<void> clearHistory() async {
+    recent.clear();
+    history.value++;
+  }
 }
 
 class _FakeVideoAsset extends AssetEntity {
