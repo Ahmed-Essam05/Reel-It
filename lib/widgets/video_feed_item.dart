@@ -1,14 +1,14 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'zoomable_video.dart';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
-import '../services/video_library_service.dart';
+import '../services/playback_store.dart';
 import '../services/thumbnail_cache.dart';
+import '../services/video_library_service.dart';
+import 'zoomable_video.dart';
 
 /// Full-screen TikTok-style player tile for a single local video.
 class VideoFeedItem extends StatefulWidget {
@@ -21,11 +21,13 @@ class VideoFeedItem extends StatefulWidget {
     required this.isPaused,
     required this.hideOverlays,
     required this.onTogglePlayPause,
-    required this.onRevealOverlays,
+    required this.onToggleFullscreen,
     required this.onToggleLike,
     required this.onDoubleTapLike,
     this.edgeSeek = true,
-    this.playbackSpeed = 1,
+    this.onBoost,
+    this.seekSeconds = 10,
+    this.boosting = false,
     this.onZoomChanged,
     this.onRetry,
     this.onSave,
@@ -41,12 +43,14 @@ class VideoFeedItem extends StatefulWidget {
   final bool isPaused;
   final bool hideOverlays;
   final VoidCallback onTogglePlayPause;
-  final VoidCallback onRevealOverlays;
+  final VoidCallback onToggleFullscreen;
   final VoidCallback onToggleLike;
   final VoidCallback onDoubleTapLike;
   final ValueChanged<bool>? onZoomChanged;
   final bool edgeSeek;
-  final double playbackSpeed;
+  final ValueChanged<bool>? onBoost;
+  final int seekSeconds;
+  final bool boosting;
   final VoidCallback? onRetry;
   final VoidCallback? onSave;
   final VoidCallback? onShare;
@@ -69,46 +73,15 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
   }
 
   bool _showHeartBurst = false;
-  bool _isFastForwarding = false;
-
-  @override
-  void didUpdateWidget(covariant VideoFeedItem oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      _isFastForwarding = false;
-    }
-  }
-
-  void _setFastForward(bool enabled) {
-    final controller = widget.controller;
-    if (controller == null || !controller.value.isInitialized) return;
-
-    if (enabled == _isFastForwarding) return;
-    controller.setPlaybackSpeed(enabled ? 2.0 : widget.playbackSpeed);
-    if (enabled && !controller.value.isPlaying) {
-      controller.play();
-    } else if (!enabled && widget.isPaused && controller.value.isPlaying) {
-      controller.pause();
-    }
-    setState(() => _isFastForwarding = enabled);
-  }
-
-  void _handleTap() {
-    if (widget.hideOverlays) {
-      widget.onRevealOverlays();
-      return;
-    }
-    widget.onTogglePlayPause();
-  }
-
   void _handleDoubleTap() {
-    widget.onRevealOverlays();
     if (widget.edgeSeek && (_tapX < .25 || _tapX > .75)) {
       final player = widget.controller;
       if (player == null || !player.value.isInitialized) return;
       final direction = _tapX < .25 ? -1 : 1;
-      final ms = (player.value.position.inMilliseconds + direction * 10000)
-          .clamp(0, player.value.duration.inMilliseconds);
+      final duration = player.value.duration.inMilliseconds;
+      final step = widget.seekSeconds.clamp(1, duration ~/ 1000 + 1) * 1000;
+      final ms = (player.value.position.inMilliseconds + direction * step)
+          .clamp(0, duration);
       player.seekTo(Duration(milliseconds: ms));
       setState(() => _seekDirection = direction);
       _seekTimer?.cancel();
@@ -143,45 +116,44 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: _handleTap,
+            onTap: widget.onTogglePlayPause,
             onDoubleTapDown: (details) {
               _tapX = details.localPosition.dx / context.size!.width;
             },
             onDoubleTap: _handleDoubleTap,
-            onLongPressStart: (_) => _setFastForward(true),
-            onLongPressEnd: (_) => _setFastForward(false),
-            onLongPressCancel: () => _setFastForward(false),
+            onLongPressStart: (_) => widget.onBoost?.call(true),
+            onLongPressEnd: (_) => widget.onBoost?.call(false),
+            onLongPressCancel: () => widget.onBoost?.call(false),
             child: Stack(
               fit: StackFit.expand,
               children: [
                 Container(color: Colors.black),
                 if (thumbnail != null)
                   Image.memory(thumbnail, fit: BoxFit.contain),
-                if (initialized)
-                  ZoomableVideo(
-                    onZoomChanged: widget.onZoomChanged,
-                    hideOverlays: widget.hideOverlays,
-                    aspectRatio: controller.value.aspectRatio,
-                    child: Center(
-                      child: AspectRatio(
-                        aspectRatio: controller.value.aspectRatio > 0
-                            ? controller.value.aspectRatio
-                            : 9 / 16,
-                        child: VideoPlayer(controller),
-                      ),
-                    ),
-                  )
-                else if (widget.onRetry != null)
-                  Center(
-                    child: TextButton(
-                      onPressed: widget.onRetry,
-                      child: const Text('Video unavailable. Retry'),
-                    ),
-                  )
-                else
-                  const Center(
-                    child: CircularProgressIndicator(color: Colors.white54),
+                ZoomableVideo(
+                  onTwoFingerTap: widget.onToggleFullscreen,
+                  onZoomChanged: widget.onZoomChanged,
+                  hideOverlays: widget.hideOverlays,
+                  canZoom: initialized,
+                  aspectRatio: initialized ? controller.value.aspectRatio : 1,
+                  child: Center(
+                    child: initialized
+                        ? AspectRatio(
+                            aspectRatio: controller.value.aspectRatio > 0
+                                ? controller.value.aspectRatio
+                                : 9 / 16,
+                            child: VideoPlayer(controller),
+                          )
+                        : widget.onRetry != null
+                        ? TextButton(
+                            onPressed: widget.onRetry,
+                            child: const Text('Video unavailable. Retry'),
+                          )
+                        : const CircularProgressIndicator(
+                            color: Colors.white54,
+                          ),
                   ),
+                ),
               ],
             ),
           ),
@@ -210,9 +182,9 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
           ),
         ),
 
-        if (_isFastForwarding)
+        if (widget.boosting && initialized && !widget.hideOverlays)
           Positioned(
-            top: MediaQuery.of(context).padding.top + 16,
+            top: MediaQuery.of(context).padding.top + 64,
             left: 0,
             right: 0,
             child: Center(
@@ -225,7 +197,7 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
                   color: Colors.black54,
                   borderRadius: BorderRadius.circular(20),
                 ),
-                child: const Row(
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
@@ -235,7 +207,7 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
                     ),
                     SizedBox(width: 6),
                     Text(
-                      '2x Speed',
+                      '${speedLabel(controller.value.playbackSpeed)} Speed',
                       style: TextStyle(
                         color: Colors.white,
                         fontSize: 13,
@@ -248,7 +220,7 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
             ),
           ),
 
-        if (widget.isPaused && !_isFastForwarding && !widget.hideOverlays)
+        if (widget.isPaused && !widget.boosting && !widget.hideOverlays)
           const IgnorePointer(
             child: Center(
               child: Icon(
@@ -259,14 +231,18 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
             ),
           ),
 
-        if (_seekDirection != 0)
+        if (_seekDirection != 0 && !widget.hideOverlays)
           IgnorePointer(
             child: Align(
               alignment: Alignment(_seekDirection * .65, 0),
-              child: Chip(label: Text(_seekDirection == 1 ? '+10 s' : '−10 s')),
+              child: Chip(
+                label: Text(
+                  '${_seekDirection == 1 ? "+" : "−"}${widget.seekSeconds} s',
+                ),
+              ),
             ),
           ),
-        if (_showHeartBurst)
+        if (_showHeartBurst && !widget.hideOverlays)
           const IgnorePointer(
             child: Center(
               child: Icon(Icons.favorite, size: 96, color: Color(0xFFFF2C55)),

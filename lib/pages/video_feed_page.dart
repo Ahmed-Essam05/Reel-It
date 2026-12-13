@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
@@ -7,13 +8,13 @@ import 'package:video_player/video_player.dart';
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
 import '../services/playback_store.dart';
-import 'settings_page.dart';
 import '../services/sort_store.dart';
 import '../services/video_library_service.dart';
 import '../widgets/save_collection_sheet.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_feed_item.dart';
 import '../widgets/video_info_sheet.dart';
+import 'settings_page.dart';
 
 /// Vertical TikTok-style swipe feed for local videos with a 3-controller
 /// sliding window (previous, current, next) to stay within Android decoder limits.
@@ -33,7 +34,7 @@ class VideoFeedPage extends StatefulWidget {
     this.onRenameVideo,
     this.onDeleteVideo,
     this.onOverlaysVisibilityChanged,
-    this.inactivityHideDuration = const Duration(seconds: 5),
+    this.includeHistory = false,
   });
 
   final List<AssetEntity> videos;
@@ -49,7 +50,7 @@ class VideoFeedPage extends StatefulWidget {
   final Future<bool> Function(AssetEntity asset, String newName)? onRenameVideo;
   final Future<bool> Function(AssetEntity asset)? onDeleteVideo;
   final ValueChanged<bool>? onOverlaysVisibilityChanged;
-  final Duration inactivityHideDuration;
+  final bool includeHistory;
 
   @override
   State<VideoFeedPage> createState() => _VideoFeedPageState();
@@ -74,20 +75,21 @@ class _VideoFeedPageState extends State<VideoFeedPage>
       widget.videos.isEmpty ? null : widget.videos[_currentIndex].id;
   bool _zoomed = false;
   bool _userPaused = false;
+  bool _boosting = false;
+  bool _playingBeforeBoost = false;
   VideoPlayerController? _visiblePlayer;
   String? _visibleId;
+  Duration _lastValidPosition = Duration.zero;
   Timer? _checkpoint;
   bool _started = false;
   double get _speed => widget.playback?.speed ?? 1;
 
   bool _keepingScreenOn = false;
-  final Set<int> _activePointers = <int>{};
 
   late int _currentIndex;
   bool _isMuted = false;
   bool _hideOverlays = false;
   bool _modalOpen = false;
-  Timer? _inactivityTimer;
 
   @override
   void initState() {
@@ -98,11 +100,13 @@ class _VideoFeedPageState extends State<VideoFeedPage>
         : widget.initialIndex.clamp(0, widget.videos.length - 1);
     widget.playback?.addListener(_preferencesChanged);
     _restoreOnOpen();
-    _pageController = PageController(initialPage: _currentIndex);
+    _pageController = PageController(
+      initialPage: _currentIndex,
+      keepPage: false,
+    );
     if (widget.videos.isNotEmpty) {
       _syncControllersAround(_currentIndex);
     }
-    _startInactivityTimer();
   }
 
   bool _opened = false;
@@ -121,6 +125,8 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   void _preferencesChanged() {
+    if (_boosting && !_playingBeforeBoost) _visiblePlayer?.pause();
+    _boosting = false;
     for (final controller in _controllers.values) {
       if (controller.value.playbackSpeed != _speed) {
         controller.setPlaybackSpeed(_speed);
@@ -141,7 +147,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
         ? null
         : oldWidget.videos[_currentIndex].id;
     final oldIndex = _currentIndex;
-    if (widget.videos.isEmpty || oldWidget.sortOrder != widget.sortOrder) {
+    if (widget.videos.isEmpty) {
       _currentIndex = 0;
     } else if (_currentIndex >= widget.videos.length ||
         widget.videos[_currentIndex].id != oldId) {
@@ -151,21 +157,35 @@ class _VideoFeedPageState extends State<VideoFeedPage>
           : oldIndex.clamp(0, widget.videos.length - 1);
     }
     _restoreOnOpen();
+    if (oldIndex != _currentIndex) _zoomed = false;
     if (oldId != _currentId) {
+      _resetBoost(oldId);
       _userPaused = false;
       _zoomed = false;
     }
     if (oldIndex != _currentIndex && _pageController.hasClients) {
       _pageController.jumpToPage(_currentIndex);
+    } else if (oldWidget.videos.isEmpty && widget.videos.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _pageController.hasClients) {
+          _pageController.jumpToPage(_currentIndex);
+        }
+      });
     }
     if (!widget.isActive || widget.videos.isEmpty) {
       _releasePlayers(oldId);
-      _inactivityTimer?.cancel();
-      _hideOverlays = false;
+      if (_hideOverlays) {
+        _hideOverlays = false;
+        unawaited(_systemBars(false));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.isActive) {
+            widget.onOverlaysVisibilityChanged?.call(false);
+          }
+        });
+      }
     } else {
       if (oldId != _currentId) _controllers[oldId]?.pause();
       _syncControllersAround(_currentIndex);
-      _revealOverlays();
     }
   }
 
@@ -174,11 +194,10 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     _foreground = state == AppLifecycleState.resumed;
     if (!_foreground) {
       _releasePlayers(_currentId);
-      _inactivityTimer?.cancel();
       if (mounted) setState(() {});
     } else if (widget.isActive) {
+      if (_hideOverlays) unawaited(_systemBars(true));
       _syncControllersAround(_currentIndex);
-      _revealOverlays();
     }
   }
 
@@ -193,7 +212,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
 
   @override
   void dispose() {
-    _inactivityTimer?.cancel();
+    if (_hideOverlays) unawaited(_systemBars(false));
     WidgetsBinding.instance.removeObserver(this);
     widget.playback?.removeListener(_preferencesChanged);
     _pageController.dispose();
@@ -207,23 +226,43 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     _checkpoint?.cancel();
     _started = false;
     _visibleId = player == null ? null : _currentId;
-    _visiblePlayer?.removeListener(_updateScreenTimeout);
+    _visiblePlayer?.removeListener(_onPlayerChanged);
     _visiblePlayer = player;
-    player?.addListener(_updateScreenTimeout);
-    _updateScreenTimeout();
+    player?.addListener(_onPlayerChanged);
+    _onPlayerChanged();
   }
 
   void _savePosition({bool started = false}) {
     final id = _visibleId;
     final player = _visiblePlayer;
-    if (id == null || player == null || !_started) return;
+    if (id == null || player == null || !_started || player.value.hasError) {
+      return;
+    }
     unawaited(
       widget.playback?.record(id, player.value.position, started: started),
     );
   }
 
-  void _updateScreenTimeout() {
-    final playing = _visiblePlayer?.value.isPlaying ?? false;
+  void _onPlayerChanged() {
+    final player = _visiblePlayer;
+    if (player != null && player.value.hasError) {
+      final id = _visibleId!;
+      // A decoder error resets the controller's position to zero.
+      if (_started) {
+        _resumeId = id;
+        _resumePosition = _lastValidPosition;
+      }
+      _watchPlayback(null);
+      _controllers.remove(id);
+      unawaited(player.dispose());
+      setState(() {
+        _boosting = false;
+        _failed.add(id);
+      });
+      return;
+    }
+    if (player != null) _lastValidPosition = player.value.position;
+    final playing = player?.value.isPlaying ?? false;
     if (playing && !_started && widget.playback != null) {
       _started = true;
       _savePosition(started: true);
@@ -238,36 +277,27 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     unawaited(VideoLibraryService.setKeepScreenOn(playing));
   }
 
-  void _startInactivityTimer() {
-    _inactivityTimer?.cancel();
-    if (!widget.isActive ||
-        _modalOpen ||
-        widget.videos.isEmpty ||
-        _activePointers.isNotEmpty) {
-      return;
+  Future<void> _systemBars(bool fullscreen) async {
+    try {
+      await const MethodChannel(
+        'com.example.tiktok_video_gallery/media_actions',
+      ).invokeMethod<void>('fullscreen', fullscreen);
+    } on MissingPluginException {
+      // Widget tests and non-Android hosts.
+    } on PlatformException catch (e) {
+      debugPrint('Could not change fullscreen: $e');
     }
-
-    _inactivityTimer = Timer(widget.inactivityHideDuration, () {
-      if (mounted &&
-          widget.isActive &&
-          !_modalOpen &&
-          !_hideOverlays &&
-          _activePointers.isEmpty) {
-        setState(() => _hideOverlays = true);
-        widget.onOverlaysVisibilityChanged?.call(true);
-      }
-    });
   }
 
-  void _revealOverlays() {
-    if (_hideOverlays && mounted) {
-      setState(() => _hideOverlays = false);
-      widget.onOverlaysVisibilityChanged?.call(false);
-    }
-    _startInactivityTimer();
+  void _toggleFullscreen() {
+    if (!widget.isActive || _modalOpen) return;
+    setState(() => _hideOverlays = !_hideOverlays);
+    unawaited(_systemBars(_hideOverlays));
+    widget.onOverlaysVisibilityChanged?.call(_hideOverlays);
   }
 
   void _disposeAllControllers() {
+    _boosting = false;
     _zoomed = false;
     _watchPlayback(null);
     for (final controller in _controllers.values) {
@@ -282,13 +312,13 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   void _onPageChanged(int index) {
-    if (index >= widget.videos.length) return;
+    if (index >= widget.videos.length || index == _currentIndex) return;
+    _resetBoost(_currentId);
     _controllers[_currentId]?.pause();
-    if (index != _currentIndex) _userPaused = false;
+    _userPaused = false;
     _direction = index < _currentIndex ? -1 : 1;
     _currentIndex = index;
     _syncControllersAround(index);
-    _revealOverlays();
     setState(() {});
   }
 
@@ -312,8 +342,9 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     }
     final player = _controllers[current.id];
     _watchPlayback(player);
+    if (_failed.contains(current.id)) return;
     if (player == null) {
-      if (!_failed.contains(current.id)) _prepare(current);
+      _prepare(current);
       return;
     }
     if (!_userPaused && !_modalOpen && !player.value.isPlaying) {
@@ -387,6 +418,41 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     }
   }
 
+  void _resetBoost(String? id) {
+    if (!_boosting) return;
+    _boosting = false;
+    _controllers[id]?.setPlaybackSpeed(_speed);
+  }
+
+  Future<void> _setBoost(String id, bool enabled) async {
+    final player = _controllers[id];
+    if (player == null || id != _currentId || enabled == _boosting) return;
+    if (enabled && !(widget.playback?.adaptiveBoost ?? true)) return;
+    if (enabled) _playingBeforeBoost = player.value.isPlaying;
+    setState(() => _boosting = enabled);
+    if (enabled) {
+      final rate = _speed >= 2 ? _speed + 1 : 2.0;
+      try {
+        await player.setPlaybackSpeed(rate);
+        if (mounted &&
+            _boosting &&
+            player == _visiblePlayer &&
+            !player.value.isPlaying) {
+          await player.play();
+        }
+      } on PlatformException catch (error) {
+        debugPrint('Could not boost speed: $error');
+        if (mounted && player == _visiblePlayer && _boosting) {
+          await _setBoost(id, false);
+        }
+      }
+    } else {
+      if (!_playingBeforeBoost) await player.pause();
+      if (player != _visiblePlayer || _boosting) return;
+      await player.setPlaybackSpeed(_speed);
+    }
+  }
+
   void _togglePlayPause(AssetEntity asset) {
     final controller = _controllers[asset.id];
     if (controller == null || !controller.value.isInitialized) return;
@@ -428,17 +494,13 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     final store = widget.collectionsStore;
     if (store == null) return;
     _modalOpen = true;
-    _inactivityTimer?.cancel();
     await showSaveToCollectionSheet(context, store, asset);
     _modalOpen = false;
-    if (mounted) {
-      _revealOverlays();
-    }
+    if (mounted) _syncControllersAround(_currentIndex);
   }
 
   Future<void> _openInfoSheet(AssetEntity asset) async {
     _modalOpen = true;
-    _inactivityTimer?.cancel();
     await showVideoInfoSheet(
       context,
       asset,
@@ -448,7 +510,6 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     if (mounted) {
       // A system write prompt may have recreated the player behind the sheet.
       _syncControllersAround(_currentIndex);
-      _revealOverlays();
     }
   }
 
@@ -457,51 +518,35 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     if (onDelete == null) return;
 
     _modalOpen = true;
-    _inactivityTimer?.cancel();
 
-    final current = _controllers[_currentId];
-    final wasPlaying = current != null && current.value.isPlaying;
-    if (wasPlaying) {
-      await current.pause();
-    }
-    if (!mounted) {
+    var deleted = false;
+    try {
+      final current = _controllers[_currentId];
+      if (current != null && current.value.isPlaying) await current.pause();
+      if (!mounted) return;
+      final confirmed = await confirmDeleteVideo(context, asset);
+      if (!mounted || !confirmed) return;
+      deleted = await onDelete(asset);
+    } on PlatformException catch (error) {
+      debugPrint('Could not delete video: $error');
+    } finally {
       _modalOpen = false;
-      return;
-    }
-
-    final confirmed = await confirmDeleteVideo(context, asset);
-    if (!mounted) {
-      _modalOpen = false;
-      return;
-    }
-
-    if (!confirmed) {
-      _modalOpen = false;
-      if (wasPlaying && widget.isActive && !_userPaused) {
-        current.play();
+      // Android consent may have disposed and replaced the original player.
+      if (mounted && (!deleted || _currentId != asset.id)) {
+        _syncControllersAround(_currentIndex);
       }
-      _revealOverlays();
-      return;
     }
-
-    final deleted = await onDelete(asset);
-    _modalOpen = false;
     if (!mounted) return;
 
     if (!deleted) {
-      if (wasPlaying && widget.isActive && !_userPaused) {
-        current.play();
-      }
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Could not delete video.')));
-      _revealOverlays();
       return;
     }
 
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Video deleted.')));
-    _revealOverlays();
 
     if (widget.showBackButton && widget.videos.isEmpty) {
       Navigator.of(context).pop();
@@ -511,35 +556,15 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   Future<void> _showSortSheet() async {
     final onSelect = widget.onSelectSortOrder;
     if (onSelect == null) return;
-
-    _modalOpen = true;
-    _inactivityTimer?.cancel();
-
-    final current = _controllers[_currentId];
-    final wasPlaying = current != null && current.value.isPlaying;
-    if (wasPlaying) {
-      await current.pause();
-    }
-    if (!mounted) {
-      _modalOpen = false;
-      return;
-    }
-
-    final activeOrder = widget.sortOrder ?? VideoSortOrder.date;
-    final selected = await showSortOrderSheet(context, activeOrder);
-    _modalOpen = false;
-    if (!mounted) return;
-
-    if (selected != null && selected != activeOrder) {
+    final order = widget.sortOrder ?? VideoSortOrder.date;
+    final selected = await showSortOrderSheet(
+      context,
+      order,
+      includeHistory: widget.includeHistory,
+    );
+    if (mounted && selected != null && selected != order) {
       await onSelect(selected);
-      _revealOverlays();
-      return;
     }
-
-    if (wasPlaying && widget.isActive && !_userPaused) {
-      _controllers[_currentId]?.play();
-    }
-    _revealOverlays();
   }
 
   @override
@@ -569,183 +594,160 @@ class _VideoFeedPageState extends State<VideoFeedPage>
         if (widget.collectionsStore != null) widget.collectionsStore!,
       ]),
       builder: (context, _) {
-        return Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerDown: (event) {
-            _activePointers.add(event.pointer);
-            _inactivityTimer?.cancel();
-          },
-          onPointerMove: (_) {
-            _inactivityTimer?.cancel();
-          },
-          onPointerUp: (event) {
-            _activePointers.remove(event.pointer);
-            if (_activePointers.isEmpty && !_hideOverlays) {
-              _startInactivityTimer();
-            }
-          },
-          onPointerCancel: (event) {
-            _activePointers.remove(event.pointer);
-            if (_activePointers.isEmpty && !_hideOverlays) {
-              _startInactivityTimer();
-            }
-          },
-          child: Stack(
-            children: [
-              PageView.builder(
-                controller: _pageController,
-                physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
-                scrollDirection: Axis.vertical,
-                itemCount: widget.videos.length,
-                onPageChanged: _onPageChanged,
-                itemBuilder: (context, index) {
-                  final asset = widget.videos[index];
-                  return VideoFeedItem(
-                    key: ValueKey(asset.id),
-                    asset: asset,
-                    controller: _controllers[asset.id],
-                    edgeSeek: widget.playback?.edgeSeek ?? true,
-                    playbackSpeed: _speed,
-                    onZoomChanged: (zoomed) {
-                      if (asset.id == _currentId) {
-                        setState(() => _zoomed = zoomed);
-                      }
-                    },
-                    onRetry: !_failed.contains(asset.id)
-                        ? null
-                        : () {
-                            _revealOverlays();
-                            setState(() => _failed.remove(asset.id));
-                            _syncControllersAround(_currentIndex);
-                          },
-                    isLiked: widget.likesStore.isLiked(asset.id),
-                    isSaved:
-                        widget.collectionsStore?.isSavedInAnyCollection(
-                          asset.id,
-                        ) ??
-                        false,
-                    isPaused: index == _currentIndex && _userPaused,
-                    hideOverlays: _hideOverlays,
-                    onTogglePlayPause: () => _togglePlayPause(asset),
-                    onRevealOverlays: _revealOverlays,
-                    onToggleLike: () => widget.likesStore.toggleLike(asset.id),
-                    onDoubleTapLike: () => widget.likesStore.like(asset.id),
-                    onSave: widget.collectionsStore != null
-                        ? () => _openSaveSheet(asset)
-                        : null,
-                    onShare: widget.onShareVideo != null
-                        ? () => _shareVideo(asset)
-                        : null,
-                    onInfo: () => _openInfoSheet(asset),
-                    onDelete: widget.onDeleteVideo != null
-                        ? () => _confirmAndDelete(asset)
-                        : null,
-                  );
-                },
-              ),
-              if (widget.showBackButton)
-                Positioned(
-                  top: MediaQuery.of(context).padding.top + 8,
-                  left: 12,
-                  child: IgnorePointer(
-                    ignoring: _hideOverlays,
-                    child: AnimatedOpacity(
-                      opacity: _hideOverlays ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 250),
-                      child: IconButton(
-                        style: IconButton.styleFrom(
-                          backgroundColor: Colors.black45,
-                        ),
-                        icon: const Icon(Icons.arrow_back, color: Colors.white),
-                        onPressed: () => Navigator.of(context).pop(),
-                      ),
-                    ),
-                  ),
-                ),
+        return Stack(
+          children: [
+            PageView.builder(
+              controller: _pageController,
+              physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
+              scrollDirection: Axis.vertical,
+              itemCount: widget.videos.length,
+              onPageChanged: _onPageChanged,
+              itemBuilder: (context, index) {
+                final asset = widget.videos[index];
+                return VideoFeedItem(
+                  key: ValueKey(asset.id),
+                  asset: asset,
+                  controller: _controllers[asset.id],
+                  edgeSeek: widget.playback?.edgeSeek ?? true,
+                  boosting: index == _currentIndex && _boosting,
+                  onBoost: (enabled) => _setBoost(asset.id, enabled),
+                  onZoomChanged: (zoomed) {
+                    if (asset.id == _currentId) {
+                      setState(() => _zoomed = zoomed);
+                    }
+                  },
+                  onRetry: !_failed.contains(asset.id)
+                      ? null
+                      : () {
+                          setState(() => _failed.remove(asset.id));
+                          _syncControllersAround(_currentIndex);
+                        },
+                  isLiked: widget.likesStore.isLiked(asset.id),
+                  isSaved:
+                      widget.collectionsStore?.isSavedInAnyCollection(
+                        asset.id,
+                      ) ??
+                      false,
+                  isPaused: index == _currentIndex && _userPaused,
+                  hideOverlays: _hideOverlays,
+                  onTogglePlayPause: () => _togglePlayPause(asset),
+                  onToggleFullscreen: _toggleFullscreen,
+                  seekSeconds: widget.playback?.seekSeconds ?? 10,
+                  onToggleLike: () => widget.likesStore.toggleLike(asset.id),
+                  onDoubleTapLike: () => widget.likesStore.like(asset.id),
+                  onSave: widget.collectionsStore != null
+                      ? () => _openSaveSheet(asset)
+                      : null,
+                  onShare: widget.onShareVideo != null
+                      ? () => _shareVideo(asset)
+                      : null,
+                  onInfo: () => _openInfoSheet(asset),
+                  onDelete: widget.onDeleteVideo != null
+                      ? () => _confirmAndDelete(asset)
+                      : null,
+                );
+              },
+            ),
+            if (widget.showBackButton)
               Positioned(
                 top: MediaQuery.of(context).padding.top + 8,
-                left: widget.showBackButton ? 64 : 12,
+                left: 12,
                 child: IgnorePointer(
                   ignoring: _hideOverlays,
                   child: AnimatedOpacity(
                     opacity: _hideOverlays ? 0.0 : 1.0,
                     duration: const Duration(milliseconds: 250),
                     child: IconButton(
-                      tooltip: _isMuted ? 'Unmute' : 'Mute',
                       style: IconButton.styleFrom(
                         backgroundColor: Colors.black45,
                       ),
-                      icon: Icon(
-                        _isMuted
-                            ? Icons.volume_off_rounded
-                            : Icons.volume_up_rounded,
-                        color: Colors.white,
-                      ),
-                      onPressed: _toggleMute,
+                      icon: const Icon(Icons.arrow_back, color: Colors.white),
+                      onPressed: () => Navigator.of(context).pop(),
                     ),
                   ),
                 ),
               ),
-              if (widget.playback != null)
-                Positioned(
-                  top: MediaQuery.paddingOf(context).top + 8,
-                  left: widget.showBackButton ? 116 : 64,
-                  child: IgnorePointer(
-                    ignoring: _hideOverlays,
-                    child: AnimatedOpacity(
-                      opacity: _hideOverlays ? 0 : 1,
-                      duration: const Duration(milliseconds: 250),
-                      child: TextButton(
-                        style: TextButton.styleFrom(
-                          backgroundColor: Colors.black45,
-                          foregroundColor: Colors.white,
-                        ),
-                        onPressed: () async {
-                          _modalOpen = true;
-                          _inactivityTimer?.cancel();
-                          final speed = await chooseSpeed(context, _speed);
-                          if (!mounted) return;
-                          _modalOpen = false;
-                          if (speed != null) {
-                            await widget.playback!.setSpeed(speed);
-                          }
-                          if (!mounted) return;
-                          _syncControllersAround(_currentIndex);
-                          _revealOverlays();
-                        },
-                        child: Text(speedLabel(_speed)),
+            Positioned(
+              top: MediaQuery.of(context).padding.top + 8,
+              left: widget.showBackButton ? 64 : 12,
+              child: IgnorePointer(
+                ignoring: _hideOverlays,
+                child: AnimatedOpacity(
+                  opacity: _hideOverlays ? 0.0 : 1.0,
+                  duration: const Duration(milliseconds: 250),
+                  child: IconButton(
+                    tooltip: _isMuted ? 'Unmute' : 'Mute',
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.black45,
+                    ),
+                    icon: Icon(
+                      _isMuted
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      color: Colors.white,
+                    ),
+                    onPressed: _toggleMute,
+                  ),
+                ),
+              ),
+            ),
+            if (widget.playback != null && !_boosting)
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + 8,
+                left: widget.showBackButton ? 116 : 64,
+                child: IgnorePointer(
+                  ignoring: _hideOverlays,
+                  child: AnimatedOpacity(
+                    opacity: _hideOverlays ? 0 : 1,
+                    duration: const Duration(milliseconds: 250),
+                    child: TextButton(
+                      style: TextButton.styleFrom(
+                        backgroundColor: Colors.black45,
+                        foregroundColor: Colors.white,
                       ),
+                      onPressed: () async {
+                        _modalOpen = true;
+                        final speed = await chooseSpeed(context, _speed);
+                        if (!mounted) return;
+                        _modalOpen = false;
+                        if (speed != null) {
+                          await widget.playback!.setSpeed(speed);
+                        }
+                        if (!mounted) return;
+                        _syncControllersAround(_currentIndex);
+                      },
+                      child: Text(speedLabel(_speed)),
                     ),
                   ),
                 ),
-              if (widget.onSelectSortOrder != null)
-                Positioned(
-                  top: MediaQuery.of(context).padding.top + 8,
-                  right: 12,
-                  child: IgnorePointer(
-                    ignoring: _hideOverlays,
-                    child: AnimatedOpacity(
-                      opacity: _hideOverlays ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 250),
-                      child: IconButton(
-                        tooltip:
-                            'Sort: ${(widget.sortOrder ?? VideoSortOrder.date).label}',
-                        style: IconButton.styleFrom(
-                          backgroundColor: Colors.black45,
-                        ),
-                        icon: Icon(
-                          widget.sortOrder == VideoSortOrder.random
-                              ? Icons.shuffle_rounded
-                              : Icons.sort_rounded,
-                          color: Colors.white,
-                        ),
-                        onPressed: _showSortSheet,
+              ),
+            if (widget.onSelectSortOrder != null)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 8,
+                right: 12,
+                child: IgnorePointer(
+                  ignoring: _hideOverlays,
+                  child: AnimatedOpacity(
+                    opacity: _hideOverlays ? 0.0 : 1.0,
+                    duration: const Duration(milliseconds: 250),
+                    child: IconButton(
+                      tooltip:
+                          'Sort: ${(widget.sortOrder ?? VideoSortOrder.date).label}',
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.black45,
                       ),
+                      icon: Icon(
+                        widget.sortOrder == VideoSortOrder.random
+                            ? Icons.shuffle_rounded
+                            : Icons.sort_rounded,
+                        color: Colors.white,
+                      ),
+                      onPressed: _showSortSheet,
                     ),
                   ),
                 ),
-            ],
-          ),
+              ),
+          ],
         );
       },
     );

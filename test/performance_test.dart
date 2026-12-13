@@ -107,6 +107,50 @@ void main() {
   );
 
   testWidgets(
+    'removing a cover updates only the affected album and preserves files',
+    (tester) async {
+      final videos = [_Video('first'), _Video('second')];
+      final likes = LikesStore();
+      final collections = CollectionsStore();
+      await likes.load();
+      await collections.load();
+      for (final asset in videos) {
+        await likes.like(asset.id);
+        await collections.addVideoToCollection('Trips', asset.id);
+        await collections.addVideoToCollection('Other', asset.id);
+      }
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SavedLibraryPage(
+              allVideos: videos,
+              likesStore: likes,
+              collectionsStore: collections,
+              sortVideos: (items, _) async => items,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey<String?>('first')), findsNWidgets(3));
+      expect(find.text('2 videos'), findsNWidgets(3));
+      expect(videos.last.counts.calls, 0);
+      await collections.removeFromCollection('Trips', {'first'});
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey<String?>('second')), findsOneWidget);
+      expect(find.text('1 video'), findsOneWidget);
+      expect(videos.last.counts.calls, 1);
+      await likes.removeMany({'first'});
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey<String?>('second')), findsNWidgets(2));
+      expect(find.text('1 video'), findsNWidgets(2));
+      expect(find.text('2 videos'), findsOneWidget);
+      expect(collections.videoIdsFor('Other'), ['first', 'second']);
+      expect(videos, hasLength(2));
+    },
+  );
+
+  testWidgets(
     'Saved defers cover requests until active and shows current likes',
     (tester) async {
       final tab = ValueNotifier(0);

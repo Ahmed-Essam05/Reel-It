@@ -7,16 +7,12 @@ import 'package:photo_manager/photo_manager.dart';
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
 import '../services/playback_store.dart';
-import '../widgets/video_selection.dart';
 import '../services/sort_store.dart';
 import '../services/video_index.dart';
-import '../widgets/save_collection_sheet.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_grid_tile.dart';
-import '../widgets/video_info_sheet.dart';
+import '../widgets/video_selection.dart';
 import 'video_feed_page.dart';
-
-enum _HomeVideoAction { info, share, save, like, delete }
 
 enum _DatePreset { any, today, last7Days, last30Days, custom }
 
@@ -26,6 +22,7 @@ class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
     this.playback,
+    this.sortVideos,
     this.batch,
     required this.videos,
     this.loadingMore = false,
@@ -48,6 +45,8 @@ class HomePage extends StatefulWidget {
   final VoidCallback? onSettings;
   final VoidCallback? onHistory;
   final PlaybackStore? playback;
+  final Future<List<AssetEntity>> Function(List<AssetEntity>, VideoSortOrder)?
+  sortVideos;
   final BatchActions? batch;
   final LikesStore likesStore;
   final CollectionsStore? collectionsStore;
@@ -83,6 +82,31 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   DateTimeRange? _dateRange;
   String? _dateLabel;
   bool _feedOpen = false;
+  VideoSortOrder? _filteredOrder;
+  int _feedRevision = 0;
+
+  Future<void> _refreshViewer() async {
+    final revision = ++_feedRevision;
+    final items = _filteredVideos();
+    final order = _filteredOrder;
+    final sorted = order == null
+        ? items
+        : await widget.sortVideos!(items, order);
+    if (mounted && _feedOpen && revision == _feedRevision) {
+      _feedVideos.value = sorted;
+    }
+  }
+
+  Future<void> _sortViewer(VideoSortOrder order) async {
+    if ((_searchQuery.trim().isNotEmpty || _dateRange != null) &&
+        widget.sortVideos != null) {
+      _filteredOrder = order;
+      await _refreshViewer();
+    } else {
+      await widget.onSelectSortOrder(order);
+    }
+  }
+
   final ValueNotifier<List<AssetEntity>> _feedVideos = ValueNotifier([]);
 
   @override
@@ -90,7 +114,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.videos != widget.videos && _feedOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _feedOpen) _feedVideos.value = _filteredVideos();
+        if (mounted && _feedOpen) _refreshViewer();
       });
     }
   }
@@ -325,6 +349,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   }
 
   Future<void> _openVideoFromIndex(List<AssetEntity> list, int index) async {
+    _filteredOrder = null;
     _feedOpen = true;
     _feedVideos.value = list;
     await Navigator.of(context).push(
@@ -341,6 +366,8 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                 initialIndex: index,
                 isActive: isActive,
                 showBackButton: true,
+                sortOrder: _filteredOrder ?? widget.sortOrder,
+                onSelectSortOrder: _sortViewer,
                 onOverlaysVisibilityChanged: widget.onOverlaysVisibilityChanged,
                 onShareVideo: widget.onShareVideo,
                 onRenameVideo: widget.onRenameVideo,
@@ -376,157 +403,9 @@ class _HomePageState extends State<HomePage> with VideoSelection {
         ),
       ),
     );
+    if (!mounted) return;
     _feedOpen = false;
     widget.onOverlaysVisibilityChanged?.call(false);
-  }
-
-  Future<void> _showVideoOptions(AssetEntity asset) async {
-    final isLiked = widget.likesStore.isLiked(asset.id);
-    final title = asset.title?.isNotEmpty == true
-        ? asset.title!
-        : 'Local Video';
-
-    final action = await showModalBottomSheet<_HomeVideoAction>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.grey.shade900,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                ListTile(
-                  leading: const Icon(
-                    Icons.info_outline_rounded,
-                    color: Colors.white,
-                  ),
-                  title: const Text(
-                    'Info',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                  onTap: () =>
-                      Navigator.of(sheetContext).pop(_HomeVideoAction.info),
-                ),
-                if (widget.onShareVideo != null)
-                  ListTile(
-                    leading: const Icon(
-                      Icons.share_rounded,
-                      color: Colors.white,
-                    ),
-                    title: const Text(
-                      'Share',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                    onTap: () =>
-                        Navigator.of(sheetContext).pop(_HomeVideoAction.share),
-                  ),
-                if (widget.collectionsStore != null)
-                  ListTile(
-                    leading: const Icon(
-                      Icons.bookmark_border_rounded,
-                      color: Colors.white,
-                    ),
-                    title: const Text(
-                      'Save to Collection',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                    onTap: () =>
-                        Navigator.of(sheetContext).pop(_HomeVideoAction.save),
-                  ),
-                ListTile(
-                  leading: Icon(
-                    isLiked ? Icons.favorite : Icons.favorite_border,
-                    color: isLiked ? const Color(0xFFFF2C55) : Colors.white,
-                  ),
-                  title: Text(
-                    isLiked ? 'Unlike' : 'Like',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  onTap: () =>
-                      Navigator.of(sheetContext).pop(_HomeVideoAction.like),
-                ),
-                if (widget.onDeleteVideo != null)
-                  ListTile(
-                    leading: const Icon(
-                      Icons.delete_outline_rounded,
-                      color: Color(0xFFFF2C55),
-                    ),
-                    title: const Text(
-                      'Delete',
-                      style: TextStyle(color: Color(0xFFFF2C55)),
-                    ),
-                    onTap: () =>
-                        Navigator.of(sheetContext).pop(_HomeVideoAction.delete),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-
-    if (!mounted || action == null) return;
-
-    switch (action) {
-      case _HomeVideoAction.info:
-        await showVideoInfoSheet(
-          context,
-          asset,
-          onRenameVideo: widget.onRenameVideo,
-        );
-      case _HomeVideoAction.share:
-        final ok = await widget.onShareVideo!(asset);
-        if (!ok && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Could not share video.')),
-          );
-        }
-      case _HomeVideoAction.save:
-        if (widget.collectionsStore != null) {
-          await showSaveToCollectionSheet(
-            context,
-            widget.collectionsStore!,
-            asset,
-          );
-        }
-      case _HomeVideoAction.like:
-        await widget.likesStore.toggleLike(asset.id);
-      case _HomeVideoAction.delete:
-        final confirmed = await confirmDeleteVideo(context, asset);
-        if (!confirmed || !mounted) return;
-        final deleted = await widget.onDeleteVideo!(asset);
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              deleted ? 'Video deleted.' : 'Could not delete video.',
-            ),
-          ),
-        );
-    }
   }
 
   @override
@@ -542,7 +421,12 @@ class _HomePageState extends State<HomePage> with VideoSelection {
           child: Column(
             children: [
               if (selecting)
-                selectionBar(filtered, widget.collectionsStore!, widget.batch!),
+                selectionBar(
+                  filtered,
+                  widget.collectionsStore,
+                  widget.batch,
+                  onRename: widget.onRenameVideo,
+                ),
               Expanded(
                 child: CustomScrollView(
                   slivers: [
@@ -607,7 +491,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                 ],
                               ),
                               if (widget.onSettings != null ||
-                                  widget.batch != null)
+                                  widget.onHistory != null)
                                 Row(
                                   children: [
                                     if (widget.onHistory != null)
@@ -617,24 +501,6 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                         label: const Text('Watch history'),
                                       ),
                                     const Spacer(),
-                                    if (widget.batch != null &&
-                                        widget.collectionsStore != null)
-                                      IconButton(
-                                        tooltip: 'Select videos',
-                                        onPressed: filtered.isEmpty
-                                            ? null
-                                            : () {
-                                                FocusScope.of(context)
-                                                    .unfocus();
-                                                _searchDebounce?.cancel();
-                                                _searchQuery =
-                                                    _searchController.text;
-                                                startSelection();
-                                              },
-                                        icon: const Icon(
-                                          Icons.checklist_rounded,
-                                        ),
-                                      ),
                                     if (widget.onSettings != null)
                                       IconButton(
                                         tooltip: 'Settings',
@@ -664,21 +530,24 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                     final position = store.position(id);
                                     final time =
                                         '${position.inMinutes}:${(position.inSeconds % 60).toString().padLeft(2, "0")}';
-                                    return ListTile(
-                                      contentPadding: EdgeInsets.zero,
-                                      leading: const Icon(
-                                        Icons.play_circle_outline,
-                                      ),
-                                      title: const Text('Continue watching'),
-                                      subtitle: Text(
-                                        video.title ?? 'Local Video',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                      trailing: Text(time),
-                                      onTap: () => _openVideoFromIndex(
-                                        filtered,
-                                        filtered.indexOf(video),
+                                    return Material(
+                                      type: MaterialType.transparency,
+                                      child: ListTile(
+                                        contentPadding: EdgeInsets.zero,
+                                        leading: const Icon(
+                                          Icons.play_circle_outline,
+                                        ),
+                                        title: const Text('Continue watching'),
+                                        subtitle: Text(
+                                          video.title ?? 'Local Video',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        trailing: Text(time),
+                                        onTap: () => _openVideoFromIndex(
+                                          filtered,
+                                          filtered.indexOf(video),
+                                        ),
                                       ),
                                     );
                                   },
@@ -834,6 +703,9 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                 Text(
                                   hasActiveFilter
                                       ? 'No matching videos'
+                                      : widget.playback?.hidden.isNotEmpty ==
+                                            true
+                                      ? 'No videos to show. Check hidden folders in Settings.'
                                       : 'No videos found on this phone yet.',
                                   textAlign: TextAlign.center,
                                   style: const TextStyle(
@@ -879,9 +751,10 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                               onTap: selecting
                                   ? () => toggleSelection(asset.id)
                                   : () => _openVideoFromIndex(filtered, index),
-                              onLongPress: selecting
-                                  ? null
-                                  : () => _showVideoOptions(asset),
+                              onLongPress: () {
+                                _searchDebounce?.cancel();
+                                startSelection(asset.id);
+                              },
                             );
                           }, childCount: filtered.length),
                         ),

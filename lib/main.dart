@@ -1,24 +1,26 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
-import 'services/catalog_source.dart';
-import 'services/library_database.dart';
-
-import 'pages/home_page.dart';
 import 'pages/album_videos_page.dart';
-import 'pages/settings_page.dart';
-import 'services/playback_store.dart';
-import 'widgets/video_selection.dart';
+import 'pages/home_page.dart';
 import 'pages/permission_gate_page.dart';
 import 'pages/saved_library_page.dart';
+import 'pages/settings_page.dart';
 import 'pages/video_feed_page.dart';
+import 'services/catalog_source.dart';
 import 'services/collections_store.dart';
+import 'services/library_database.dart';
 import 'services/likes_store.dart';
+import 'services/playback_store.dart';
 import 'services/sort_store.dart';
+import 'services/video_index.dart';
 import 'services/video_library_service.dart';
+import 'widgets/video_selection.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -31,7 +33,7 @@ class OfflineVideoApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Reel It',
+      title: 'Reel gallery',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: Colors.black,
@@ -64,6 +66,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     delete: _deleteSelected,
   );
   final SortStore _sortStore = SortStore();
+  final _feedSort = SortStore(storageKey: 'feed_sort_order');
+  final _visible = ValueNotifier<List<AssetEntity>>(const []);
+  final _saved = ValueNotifier<List<AssetEntity>>(const []);
+  final _feed = ValueNotifier<List<AssetEntity>>(const []);
+  int _feedRequest = 0;
   final GlobalKey<NavigatorState> _homeNavKey = GlobalKey<NavigatorState>();
   final GlobalKey<NavigatorState> _savedNavKey = GlobalKey<NavigatorState>();
   final ValueNotifier<int> _tabIndexNotifier = ValueNotifier<int>(0);
@@ -86,6 +93,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _catalog.addListener(_syncVisibility);
+    _playback.addListener(_syncVisibility);
+    _collectionsStore.visibleInSaved = (id) =>
+        VideoIndex(_saved.value)[id] != null;
     _initApp();
   }
 
@@ -98,6 +109,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _collectionsStore.dispose();
     _sortStore.dispose();
     _tabIndexNotifier.dispose();
+    _visible.dispose();
+    _saved.dispose();
+    _feed.dispose();
+    _feedSort.dispose();
     _catalog.dispose();
     super.dispose();
   }
@@ -114,6 +129,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _likesStore.load(database: db),
         _collectionsStore.load(database: db),
         _sortStore.load(),
+        _feedSort.load(),
         _playback.load(db),
       ]);
     } catch (error) {
@@ -138,7 +154,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     final permission = await _libraryService.requestVideoPermission();
     if (!mounted) return;
+    await _loadWithPermission(permission);
+  }
 
+  Future<void> _loadWithPermission(PermissionState permission) async {
     if (!permission.hasAccess) {
       setState(() {
         _hasPermission = false;
@@ -161,6 +180,43 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       return;
     }
     if (mounted) await _maybePromptManageMedia();
+  }
+
+  void _syncVisibility() {
+    _saved.value = _playback.visibleVideos(_videos, saved: true);
+    final visible = _playback.visibleVideos(_videos);
+    if (visible == _visible.value) return;
+    _visible.value = visible;
+    unawaited(_refreshFeed());
+  }
+
+  Future<void> _refreshFeed({bool changedOrder = false}) async {
+    final request = ++_feedRequest;
+    final videos = _visible.value;
+    final order = _feedSort.sortOrder;
+    if (order == _sortStore.sortOrder && order != VideoSortOrder.random) {
+      _feed.value = videos;
+      return;
+    }
+    // Reconcile first so a hidden or deleted item cannot stay on screen
+    // while a size query runs. Preserve shuffle order on catalog changes.
+    final byId = {for (final asset in videos) asset.id: asset};
+    final kept = [
+      for (final asset in _feed.value)
+        if (byId.remove(asset.id) case final AssetEntity updated) updated,
+    ];
+    if (order == VideoSortOrder.random && !changedOrder) {
+      _feed.value = [...kept, ...(byId.values.toList()..shuffle())];
+      return;
+    }
+    if (!changedOrder && kept.length != _feed.value.length) _feed.value = kept;
+    final sorted = await _libraryService.sortVideos(videos, order);
+    if (mounted && request == _feedRequest) _feed.value = sorted;
+  }
+
+  Future<void> _selectFeedSort(VideoSortOrder order) async {
+    await _feedSort.setSortOrder(order);
+    if (mounted) await _refreshFeed(changedOrder: true);
   }
 
   void _publishCatalog(List<AssetEntity> videos) {
@@ -187,8 +243,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final atPermissionGate = !_loading && !_catalogFailed && !_hasPermission;
     if (state == AppLifecycleState.resumed &&
-        _catalogComplete &&
+        (_catalogComplete || atPermissionGate) &&
         !_refreshing) {
       _refreshOnResume();
     }
@@ -201,6 +258,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     try {
       final permission = await _libraryService.currentPermission();
       if (!mounted) return;
+      if (!_catalogComplete) {
+        // Returning from Settings must not trigger another permission prompt.
+        if (!_loading && !_hasPermission && permission.hasAccess) {
+          setState(() => _loading = true);
+          await _loadWithPermission(permission);
+        }
+        return;
+      }
       if (!permission.hasAccess) {
         _catalogComplete = false;
         _catalog.value = const [];
@@ -353,7 +418,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _homeNavKey.currentState!.push(
       MaterialPageRoute<void>(
         builder: (_) => ValueListenableBuilder(
-          valueListenable: _catalog,
+          valueListenable: _visible,
           builder: (_, videos, _) => AlbumVideosPage(
             title: 'Watch history',
             isHistory: true,
@@ -377,16 +442,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   void _onSelectTab(int index) {
-    if (index == _tabIndex) {
-      final nav = index == 0
-          ? _homeNavKey.currentState
-          : (index == 2 ? _savedNavKey.currentState : null);
-      nav?.popUntil((route) => route.isFirst);
-      if (_hideBottomBar) {
-        setState(() => _hideBottomBar = false);
-      }
-      return;
-    }
+    final leaving = _tabIndex == 0
+        ? _homeNavKey.currentState
+        : _tabIndex == 2
+        ? _savedNavKey.currentState
+        : null;
+    // Pop nested viewers and local selection history, retaining the root grid.
+    leaving?.popUntil(
+      (route) => route.isFirst && !route.willHandlePopInternally,
+    );
+    if (index == _tabIndex) return;
 
     setState(() {
       _tabIndex = index;
@@ -465,8 +530,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               key: _homeNavKey,
               onGenerateRoute: (_) => MaterialPageRoute<void>(
                 builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
-                  valueListenable: _catalog,
-                  builder: (_, _, _) => HomePage(
+                  valueListenable: _visible,
+                  builder: (_, videos, _) => HomePage(
+                    sortVideos: _libraryService.sortVideos,
                     playback: _playback,
                     batch: _batch,
                     onHistory: _openHistory,
@@ -477,7 +543,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       ),
                     ),
                     loadingMore: !_catalogComplete,
-                    videos: _videos,
+                    videos: videos,
                     likesStore: _likesStore,
                     collectionsStore: _collectionsStore,
                     sortOrder: _sortStore.sortOrder,
@@ -493,34 +559,37 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            ListenableBuilder(
-              listenable: _playback,
-              builder: (_, _) => VideoFeedPage(
-                playback: _playback,
-                videos: _playback.forFeed(_videos),
-                likesStore: _likesStore,
-                collectionsStore: _collectionsStore,
-                isActive: _tabIndex == 1,
-                sortOrder: _sortStore.sortOrder,
-                onSelectSortOrder: _selectSortOrder,
-                onOverlaysVisibilityChanged: _handleOverlaysVisibilityChanged,
-                onShareVideo: _libraryService.shareVideo,
-                onRenameVideo: _renameVideo,
-                onDeleteVideo: _deleteVideo,
+            TickerMode(
+              enabled: _tabIndex == 1,
+              child: ValueListenableBuilder(
+                valueListenable: _feed,
+                builder: (_, videos, _) => VideoFeedPage(
+                  playback: _playback,
+                  videos: videos,
+                  likesStore: _likesStore,
+                  collectionsStore: _collectionsStore,
+                  isActive: _tabIndex == 1,
+                  sortOrder: _feedSort.sortOrder,
+                  onSelectSortOrder: _selectFeedSort,
+                  onOverlaysVisibilityChanged: _handleOverlaysVisibilityChanged,
+                  onShareVideo: _libraryService.shareVideo,
+                  onRenameVideo: _renameVideo,
+                  onDeleteVideo: _deleteVideo,
+                ),
               ),
             ),
             Navigator(
               key: _savedNavKey,
               onGenerateRoute: (_) => MaterialPageRoute<void>(
                 builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
-                  valueListenable: _catalog,
-                  builder: (_, _, _) => !_catalogComplete
+                  valueListenable: _saved,
+                  builder: (_, videos, _) => !_catalogComplete
                       ? const Center(child: CircularProgressIndicator())
                       : SavedLibraryPage(
-                          allVideos: _videos,
+                          allVideos: videos,
                           playback: _playback,
                           batch: _batch,
-                          catalog: _catalog,
+                          catalog: _saved,
                           likesStore: _likesStore,
                           collectionsStore: _collectionsStore,
                           sortVideos: _libraryService.sortVideos,

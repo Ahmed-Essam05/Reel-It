@@ -3,19 +3,20 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart' show MethodChannel;
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tiktok_video_gallery/pages/album_videos_page.dart';
 import 'package:tiktok_video_gallery/pages/home_page.dart';
-import 'package:tiktok_video_gallery/pages/settings_page.dart';
-import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/pages/permission_gate_page.dart';
 import 'package:tiktok_video_gallery/pages/saved_library_page.dart';
+import 'package:tiktok_video_gallery/pages/settings_page.dart';
 import 'package:tiktok_video_gallery/pages/video_feed_page.dart';
+import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/collections_store.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/services/video_library_service.dart';
 import 'package:tiktok_video_gallery/widgets/video_feed_item.dart';
@@ -23,6 +24,216 @@ import 'package:tiktok_video_gallery/widgets/video_grid_tile.dart';
 import 'package:tiktok_video_gallery/widgets/video_selection.dart';
 
 void main() {
+  testWidgets(
+    'search and date viewers sort only their results and leave Home unchanged',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final today = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        if (call.method == 'videoSizes') {
+          return {'0': 1, '1': 2, '2': 3, '3': 4};
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      final videos = [
+        for (var i = 0; i < 4; i++)
+          _FakeVideoAsset(
+            id: '$i',
+            title: i == 1 ? 'other.mp4' : 'trip${4 - i}.mp4',
+            createDateSecond: i == 3 ? 1 : today,
+            bytes: i + 1,
+          ),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HomePage(
+              videos: videos,
+              likesStore: LikesStore(),
+              sortOrder: VideoSortOrder.date,
+              sortVideos: VideoLibraryService().sortVideos,
+              onSelectSortOrder: (_) async =>
+                  fail('Filtered sort changed Home'),
+            ),
+          ),
+        ),
+      );
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> checkViewer(List<String> expected) async {
+        await tap(find.byType(VideoGridTile).first);
+        final viewer = find.byType(VideoFeedPage);
+        await tap(find.byTooltip('Sort: Date'));
+        for (final order in ['Name', 'Date', 'Size', 'Random']) {
+          expect(find.text(order), findsOneWidget);
+        }
+        expect(find.text('Watch order'), findsNothing);
+        await tap(find.text('Size'));
+        expect(
+          tester.widget<VideoFeedPage>(viewer).videos.map((v) => v.id),
+          expected,
+        );
+        expect(find.byTooltip('Sort: Size'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('Date'), findsOneWidget);
+      }
+
+      await tester.enterText(find.byType(TextField), 'TRIP');
+      await tester.pump(const Duration(milliseconds: 250));
+      await checkViewer(['3', '2', '0']);
+      await tap(find.byTooltip('Filter by date'));
+      await tap(find.text('Today'));
+      await checkViewer(['2', '0']);
+      await tap(find.byIcon(Icons.clear_rounded));
+      await checkViewer(['2', '1', '0']);
+    },
+  );
+
+  testWidgets(
+    'history viewer restores its original watch order after playback changes recency',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final store = _RecentPlayback();
+      final videos = [
+        for (final id in ['1', '2', '3'])
+          _FakeVideoAsset(
+            id: id,
+            title: '$id.mp4',
+            createDateSecond: int.parse(id),
+            bytes: 1,
+          ),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AlbumVideosPage(
+            title: 'Watch history',
+            isHistory: true,
+            isLikedAlbum: false,
+            allVideos: videos,
+            playback: store,
+            likesStore: LikesStore(),
+            collectionsStore: CollectionsStore(),
+            sortVideos: VideoLibraryService().sortVideos,
+          ),
+        ),
+      );
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      final tiles = find.byType(VideoGridTile);
+      await tap(tiles.last);
+      store.recent
+        ..remove('1')
+        ..insert(0, '1');
+      store.history.value++;
+      await tester.pump();
+      Iterable<String> ids() => tester
+          .widget<VideoFeedPage>(find.byType(VideoFeedPage))
+          .videos
+          .map((v) => v.id);
+      await tap(find.byTooltip('Sort: Watch order'));
+      await tap(find.text('Name'));
+      expect(ids(), ['1', '3']);
+      await tap(find.byTooltip('Sort: Name'));
+      await tap(find.text('Watch order'));
+      expect(ids(), ['3', '1']);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.widget<VideoGridTile>(tiles.first).asset.id, '1');
+    },
+  );
+
+  testWidgets(
+    'selection exits on last deselection, clear, Back and renaming out of search',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final videos = [
+        for (final id in ['1', '2'])
+          _FakeVideoAsset(
+            id: id,
+            title: 'trip$id.mp4',
+            createDateSecond: 1,
+            bytes: 1,
+          ),
+      ];
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                update = setState;
+                return HomePage(
+                  videos: videos,
+                  likesStore: LikesStore(),
+                  sortOrder: VideoSortOrder.date,
+                  onSelectSortOrder: (_) async {},
+                  onRenameVideo: (video, name) async {
+                    update(
+                      () => videos[0] = _FakeVideoAsset(
+                        id: video.id,
+                        title: '$name.mp4',
+                        createDateSecond: 1,
+                        bytes: 1,
+                      ),
+                    );
+                    return true;
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      final tiles = find.byType(VideoGridTile);
+      Future<void> select() async {
+        await tester.longPress(tiles.first);
+        await tester.pumpAndSettle();
+        expect(find.text('1 selected'), findsOneWidget);
+        expect(find.byTooltip('Info'), findsOneWidget);
+        expect(find.byTooltip('Remove from collection'), findsNothing);
+        expect(find.byTooltip('Unlike selected'), findsNothing);
+      }
+
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      await select();
+      await tap(tiles.first);
+      expect(find.byTooltip('Close selection'), findsNothing);
+      await select();
+      await tap(find.byTooltip('Select all'));
+      await tap(find.byTooltip('Clear selection'));
+      expect(find.byTooltip('Close selection'), findsNothing);
+      await select();
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Close selection'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'trip');
+      await tester.pump(const Duration(milliseconds: 250));
+      await select();
+      await tap(find.byTooltip('Info'));
+      await tap(find.text('Rename'));
+      await tester.enterText(find.byType(TextField), 'beach');
+      await tap(find.text('Save'));
+      expect(videos.first.title, 'beach.mp4');
+      expect(find.byTooltip('Close selection'), findsNothing);
+      expect(tiles, findsOneWidget);
+    },
+  );
+
   test('LikesStore persists liked video IDs offline', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
 
@@ -64,7 +275,7 @@ void main() {
       ),
     );
 
-    expect(find.text('Let Reel It see your videos'), findsOneWidget);
+    expect(find.text('Let Reel gallery see your videos'), findsOneWidget);
     expect(find.text('Allow Video Access'), findsOneWidget);
 
     await tester.tap(find.text('Allow Video Access'));
@@ -90,6 +301,85 @@ void main() {
     await reloadedAgain.load();
     expect(reloadedAgain.sortOrder, VideoSortOrder.size);
   });
+
+  test(
+    'Feed inherits the legacy sort only once and stays independent',
+    () async {
+      SharedPreferences.setMockInitialValues({'video_sort_order': 'size'});
+      final home = SortStore();
+      final feed = SortStore(storageKey: 'feed_sort_order');
+      await home.load();
+      await feed.load();
+      expect(feed.sortOrder, VideoSortOrder.size);
+      await home.setSortOrder(VideoSortOrder.name);
+      final reopened = SortStore(storageKey: 'feed_sort_order');
+      await reopened.load();
+      expect(reopened.sortOrder, VideoSortOrder.size);
+      await reopened.setSortOrder(VideoSortOrder.random);
+      await home.load();
+      expect(home.sortOrder, VideoSortOrder.name);
+    },
+  );
+
+  testWidgets(
+    'the viewer sorts its collection and remembers that album alone',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final collections = CollectionsStore();
+      final likes = LikesStore();
+      await collections.load();
+      await likes.load();
+      final videos = [
+        for (final id in ['1', '2'])
+          _FakeVideoAsset(
+            id: id,
+            title: '$id.mp4',
+            createDateSecond: int.parse(id),
+            bytes: 1,
+          ),
+      ];
+      for (final name in ['Trips', 'Other']) {
+        await collections.addVideosToCollection(name, ['1', '2']);
+      }
+      final tiles = find.byType(VideoGridTile);
+      Future<void> open(String name) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AlbumVideosPage(
+              key: ValueKey(name),
+              title: name,
+              isLikedAlbum: false,
+              allVideos: videos,
+              likesStore: likes,
+              collectionsStore: collections,
+              sortVideos: VideoLibraryService().sortVideos,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      String firstId() => tester.widget<VideoGridTile>(tiles.first).asset.id;
+      await open('Trips');
+      expect(firstId(), '2');
+      await tester.tap(tiles.first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Sort: Date'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Name'));
+      await tester.pumpAndSettle();
+      final viewer = tester.widget<VideoFeedPage>(find.byType(VideoFeedPage));
+      expect(viewer.videos.map((asset) => asset.id), ['1', '2']);
+      expect(viewer.sortOrder, VideoSortOrder.name);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(firstId(), '1');
+      await open('Other');
+      expect(firstId(), '2');
+      await open('Trips');
+      expect(firstId(), '1');
+    },
+  );
 
   test(
     'VideoLibraryService.sortVideos sorts by date, name, size, and random',
@@ -233,49 +523,46 @@ void main() {
     expect(find.text('2.0 KB'), findsOneWidget);
   });
 
-  testWidgets(
-    'VideoFeedPage hides overlays after inactivity and restores on tap',
-    (WidgetTester tester) async {
-      SharedPreferences.setMockInitialValues(<String, Object>{});
-      final likesStore = LikesStore();
-      await likesStore.load();
+  testWidgets('VideoFeedPage keeps overlays visible indefinitely', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final likesStore = LikesStore();
+    await likesStore.load();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: VideoFeedPage(
-              videos: <AssetEntity>[
-                _FakeVideoAsset(
-                  id: '1',
-                  title: 'auto_hide.mp4',
-                  createDateSecond: 100,
-                  bytes: 100,
-                ),
-              ],
-              likesStore: likesStore,
-              inactivityHideDuration: const Duration(seconds: 5),
-            ),
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VideoFeedPage(
+            videos: <AssetEntity>[
+              _FakeVideoAsset(
+                id: '1',
+                title: 'auto_hide.mp4',
+                createDateSecond: 100,
+                bytes: 100,
+              ),
+            ],
+            likesStore: likesStore,
           ),
         ),
-      );
+      ),
+    );
 
-      AnimatedOpacity overlayOpacity() => tester
-          .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
-          .first;
-      expect(overlayOpacity().opacity, 1.0);
+    AnimatedOpacity overlayOpacity() =>
+        tester.widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity)).first;
+    expect(overlayOpacity().opacity, 1.0);
 
-      await tester.pump(const Duration(seconds: 5));
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(overlayOpacity().opacity, 0.0);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(overlayOpacity().opacity, 1.0);
 
-      await tester.tap(find.byType(VideoFeedPage));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(overlayOpacity().opacity, 1.0);
-    },
-  );
+    await tester.tap(find.byType(VideoFeedPage));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(overlayOpacity().opacity, 1.0);
+  });
 
-  testWidgets('HomePage shows videos and long-press action menu', (
+  testWidgets('HomePage long press selects one video with Info', (
     WidgetTester tester,
   ) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -311,10 +598,15 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('Info'), findsOneWidget);
-    expect(find.text('Share'), findsOneWidget);
-    expect(find.text('Like'), findsOneWidget);
-    expect(find.text('Delete'), findsOneWidget);
+    expect(find.text('1 selected'), findsOneWidget);
+    await tester.tap(find.byTooltip('Info'));
+    await tester.pumpAndSettle();
+    expect(find.text('Video Info'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(VideoGridTile));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Close selection'), findsNothing);
   });
 
   test(
@@ -363,7 +655,7 @@ void main() {
             isPaused: true,
             hideOverlays: false,
             onTogglePlayPause: () => toggled = true,
-            onRevealOverlays: () {},
+            onToggleFullscreen: () {},
             onToggleLike: () {},
             onDoubleTapLike: () {},
           ),
@@ -700,7 +992,6 @@ void main() {
                 ),
               ],
               likesStore: likesStore,
-              inactivityHideDuration: const Duration(seconds: 5),
             ),
           ),
         ),
@@ -719,11 +1010,11 @@ void main() {
       // Still touching/moving after 6 seconds total -> overlays remain visible
       expect(overlayOpacity().opacity, 1.0);
 
-      // Release pointer, then wait 5 seconds of true idleness -> overlays hide
+      // Release pointer, then wait through another idle period.
       await gesture.up();
       await tester.pump(const Duration(seconds: 5));
       await tester.pump(const Duration(milliseconds: 300));
-      expect(overlayOpacity().opacity, 0.0);
+      expect(overlayOpacity().opacity, 1.0);
     },
   );
   testWidgets(
@@ -781,29 +1072,33 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('Select videos'));
-      await tap(find.byType(VideoGridTile).first);
+      await tester.longPress(find.byType(VideoGridTile).first);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Info'), findsOneWidget);
       await tap(find.byType(VideoGridTile).at(1));
       expect(find.text('2 selected'), findsOneWidget);
+      expect(find.byTooltip('Info'), findsNothing);
       await tap(find.byTooltip('Add to collection'));
       await tap(find.text('Trips'));
       expect(collections.videoIdsFor('Trips'), ['1', '2']);
-      await tap(find.byTooltip('Select videos'));
+      await tester.longPress(find.byType(VideoGridTile).first);
+      await tester.pumpAndSettle();
       await tap(find.byTooltip('Select all'));
       await tap(find.byTooltip('Share selected'));
       expect(shared, {'1', '2', '3'});
-      await tap(find.byTooltip('Select videos'));
+      await tester.longPress(find.byType(VideoGridTile).first);
+      await tester.pumpAndSettle();
       await tap(find.byTooltip('Select all'));
-      await tap(find.byTooltip('Delete selected'));
+      await tap(find.byTooltip('Delete from device'));
       await tap(find.text('Cancel'));
       expect(deleted, isEmpty);
       expect(find.text('3 selected'), findsOneWidget);
-      await tap(find.byTooltip('Delete selected'));
-      await tap(find.text('Delete'));
+      await tap(find.byTooltip('Delete from device'));
+      await tap(find.widgetWithText(TextButton, 'Delete').last);
       expect(deleted, {'1', '2', '3'});
       expect(find.text('2 selected'), findsOneWidget);
       await tap(find.byTooltip('Close selection'));
-      expect(find.byTooltip('Select videos'), findsOneWidget);
+      expect(find.byTooltip('Select videos'), findsNothing);
     },
   );
 
@@ -843,48 +1138,66 @@ void main() {
     await tester.pumpAndSettle();
     expect(store.collectionNames, ['First', 'Second']);
   });
-  testWidgets(
-    'settings applies speed, edge seek and feed-only folder selection',
-    (tester) async {
-      SharedPreferences.setMockInitialValues({});
-      final store = PlaybackStore();
-      await store.loadPreferences();
-      final catalog = ValueNotifier<List<AssetEntity>>([
-        for (final path in ['DCIM/Camera/', 'Download/'])
-          _FakeVideoAsset(
-            id: path,
-            title: 'a.mp4',
-            createDateSecond: 1,
-            bytes: 1,
-            relativePath: path,
-          ),
-      ]);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SettingsPage(store: store, catalog: catalog),
+  testWidgets('settings applies speed, custom seeking and folder exclusions', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final store = PlaybackStore();
+    await store.loadPreferences();
+    final catalog = ValueNotifier<List<AssetEntity>>([
+      for (final path in ['DCIM/Camera/', 'Download/'])
+        _FakeVideoAsset(
+          id: path,
+          title: 'a.mp4',
+          createDateSecond: 1,
+          bytes: 1,
+          relativePath: path,
         ),
-      );
-      Future<void> tap(String text) async {
-        await tester.tap(find.text(text));
-        await tester.pumpAndSettle();
-      }
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SettingsPage(store: store, catalog: catalog),
+      ),
+    );
+    Future<void> tap(String text) async {
+      await tester.ensureVisible(find.text(text));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(text));
+      await tester.pumpAndSettle();
+    }
 
-      await tap('Playback speed');
-      for (final label in ['0.5×', '1×', '1.5×', '2×', '3×']) {
-        expect(find.text(label), findsWidgets);
-      }
-      await tap('3×');
-      await tap('Double-tap to seek');
-      await tap('Hidden folders');
-      await tap('DCIM/Camera');
-      await tap('Apply');
-      expect(store.speed, 3);
-      expect(store.edgeSeek, isFalse);
-      expect(store.forFeed(catalog.value).single.id, 'Download/');
-      expect(catalog.value.length, 2);
-      expect(find.text('1 hidden from the Feed tab'), findsOneWidget);
-    },
-  );
+    await tap('Playback speed');
+    for (final label in ['0.5×', '1×', '1.5×', '2×', '3×']) {
+      expect(find.text(label), findsWidgets);
+    }
+    await tap('3×');
+    for (final seconds in [5, 10]) {
+      await tap('Seek duration');
+      await tap('$seconds seconds');
+      expect(store.seekSeconds, seconds);
+    }
+    await tap('Seek duration');
+    await tap('Custom duration');
+    for (final invalid in ['0', '-5', '1.5', '']) {
+      await tester.enterText(find.byType(TextFormField), invalid);
+      await tap('Save');
+      expect(find.text('Enter a positive whole number'), findsOneWidget);
+      expect(store.seekSeconds, 10);
+    }
+    await tester.enterText(find.byType(TextFormField), '17');
+    await tap('Save');
+    expect(store.seekSeconds, 17);
+    expect(find.text('17 sec'), findsOneWidget);
+    await tap('Double-tap seeking');
+    await tap('Hidden folders');
+    await tap('DCIM/Camera');
+    await tap('Apply');
+    expect(store.speed, 3);
+    expect(store.edgeSeek, isFalse);
+    expect(store.visibleVideos(catalog.value).single.id, 'Download/');
+    expect(catalog.value.length, 2);
+    expect(find.widgetWithText(ListTile, '1'), findsOneWidget);
+  });
   testWidgets(
     'Home resumes the latest video and history shows accessible videos in watch order',
     (tester) async {
@@ -950,7 +1263,7 @@ void main() {
             .map((tile) => tile.asset.id),
         ['3', '1'],
       );
-      await tester.tap(find.byTooltip('Select videos'));
+      await tester.longPress(find.byType(VideoGridTile).first);
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Select all'));
       await tester.pumpAndSettle();
@@ -963,6 +1276,70 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('No watch history yet'), findsOneWidget);
       expect(videos.length, 3);
+    },
+  );
+  testWidgets(
+    'bulk removal and unlike leave files and other memberships intact',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final collections = CollectionsStore();
+      final likes = LikesStore();
+      await collections.load();
+      await likes.load();
+      final videos = [
+        for (final id in ['1', '2'])
+          _FakeVideoAsset(
+            id: id,
+            title: '$id.mp4',
+            createDateSecond: 1,
+            bytes: 1,
+          ),
+      ];
+      for (final video in videos) {
+        await likes.like(video.id);
+        await collections.addVideoToCollection('Trips', video.id);
+        await collections.addVideoToCollection('Other', video.id);
+      }
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      for (final liked in [false, true]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AlbumVideosPage(
+              key: ValueKey(liked),
+              title: liked ? 'Liked' : 'Trips',
+              isLikedAlbum: liked,
+              allVideos: videos,
+              likesStore: likes,
+              collectionsStore: collections,
+              sortVideos: VideoLibraryService().sortVideos,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final tiles = find.byType(VideoGridTile);
+        expect(tiles, findsNWidgets(2));
+        await tester.longPress(tiles.first);
+        await tester.pumpAndSettle();
+        await tap(find.byTooltip('Select all'));
+        await tap(
+          find.byTooltip(liked ? 'Unlike selected' : 'Remove from collection'),
+        );
+        await tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(liked ? 'Unlike' : 'Remove'),
+          ),
+        );
+        expect(tiles, findsNothing);
+        expect(likes.count, liked ? 0 : 2);
+        expect(collections.videoIdsFor('Trips'), isEmpty);
+        expect(collections.videoIdsFor('Other'), ['1', '2']);
+        expect(videos.length, 2);
+      }
     },
   );
 }

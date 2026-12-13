@@ -38,7 +38,7 @@ class PermissionGatePage extends StatelessWidget {
               ),
               const SizedBox(height: 24),
               const Text(
-                'Let Reel It see your videos',
+                'Let Reel gallery see your videos',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: Colors.white,

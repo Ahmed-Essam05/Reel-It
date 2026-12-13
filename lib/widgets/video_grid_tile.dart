@@ -63,6 +63,7 @@ class _VideoGridTileState extends State<VideoGridTile> {
         children: [
           Container(color: Colors.grey.shade900),
           FutureBuilder<Uint8List?>(
+            key: ValueKey(widget.asset.id),
             future: _thumbFuture,
             builder: (context, snapshot) {
               final bytes = snapshot.data;

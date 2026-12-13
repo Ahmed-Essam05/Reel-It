@@ -87,9 +87,7 @@ Future<void> showSaveToCollectionSheet(
                             name,
                             asset.id,
                           );
-                          final count = collectionsStore
-                              .videoIdsFor(name)
-                              .length;
+                          final count = collectionsStore.visibleCount(name);
                           return ListTile(
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(12),

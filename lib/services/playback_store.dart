@@ -20,6 +20,9 @@ class PlaybackStore extends ChangeNotifier {
   double _speed = 1;
   bool _continueWatching = true;
   bool _edgeSeek = true;
+  int _seekSeconds = 10;
+  bool _adaptiveBoost = true;
+  bool _filterSaved = true;
   Set<String> _hidden = {};
   final _positions = <String, int>{};
   final history = ValueNotifier<int>(0);
@@ -27,6 +30,9 @@ class PlaybackStore extends ChangeNotifier {
 
   double get speed => _speed;
   bool get continueWatching => _continueWatching;
+  int get seekSeconds => _seekSeconds;
+  bool get adaptiveBoost => _adaptiveBoost;
+  bool get filterSaved => _filterSaved;
   bool get edgeSeek => _edgeSeek;
   Set<String> get hidden => Set.unmodifiable(_hidden);
   Iterable<String> get recent => _positions.keys.toList().reversed;
@@ -48,6 +54,9 @@ class PlaybackStore extends ChangeNotifier {
     _speed = speeds.contains(saved) ? saved! : 1;
     _continueWatching = _prefs.getBool('continue_watching') ?? true;
     _edgeSeek = _prefs.getBool('edge_seek') ?? true;
+    _seekSeconds = _prefs.getInt('seek_seconds') ?? 10;
+    _adaptiveBoost = _prefs.getBool('adaptive_boost') ?? true;
+    _filterSaved = _prefs.getBool('filter_saved') ?? true;
     _hidden = _prefs.getStringList('hidden_folders')?.toSet() ?? {};
     _feedCache = Expando();
   }
@@ -71,6 +80,25 @@ class PlaybackStore extends ChangeNotifier {
     await _prefs.setBool('edge_seek', value);
   }
 
+  Future<void> setSeekSeconds(int seconds) async {
+    if (seconds <= 0) return;
+    _seekSeconds = seconds;
+    notifyListeners();
+    await _prefs.setInt('seek_seconds', seconds);
+  }
+
+  Future<void> setAdaptiveBoost(bool enabled) async {
+    _adaptiveBoost = enabled;
+    notifyListeners();
+    await _prefs.setBool('adaptive_boost', enabled);
+  }
+
+  Future<void> setFilterSaved(bool enabled) async {
+    _filterSaved = enabled;
+    notifyListeners();
+    await _prefs.setBool('filter_saved', enabled);
+  }
+
   Future<void> setHidden(Set<String> folders) async {
     _hidden = Set.of(folders);
     _feedCache = Expando();
@@ -81,8 +109,11 @@ class PlaybackStore extends ChangeNotifier {
   // Keep list identity stable on overlay changes, even with exclusions.
   var _feedCache = Expando<List<AssetEntity>>();
 
-  List<AssetEntity> forFeed(List<AssetEntity> videos) {
-    if (_hidden.isEmpty) return videos;
+  List<AssetEntity> visibleVideos(
+    List<AssetEntity> videos, {
+    bool saved = false,
+  }) {
+    if (_hidden.isEmpty || (saved && !_filterSaved)) return videos;
     return _feedCache[videos] ??= videos
         .where((v) => !_hidden.contains(folderOf(v)))
         .toList(growable: false);

@@ -12,6 +12,9 @@ import android.os.Build
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.Executors
 import java.io.ByteArrayOutputStream
 import io.flutter.embedding.android.FlutterActivity
@@ -148,6 +151,18 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "fullscreen" -> {
+                        val bars = WindowCompat.getInsetsController(window, window.decorView)
+                        if (call.arguments == true) {
+                            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                            bars.hide(WindowInsetsCompat.Type.systemBars())
+                        } else {
+                            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                            bars.show(WindowInsetsCompat.Type.systemBars())
+                        }
+                        result.success(null)
+                    }
+
                     "setKeepScreenOn" -> {
                         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                         if (call.arguments == true) window.addFlags(flag)

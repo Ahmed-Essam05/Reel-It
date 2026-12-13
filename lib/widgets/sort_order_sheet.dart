@@ -5,8 +5,9 @@ import '../services/sort_store.dart';
 /// Shows a modal bottom sheet allowing the user to pick a [VideoSortOrder].
 Future<VideoSortOrder?> showSortOrderSheet(
   BuildContext context,
-  VideoSortOrder activeOrder,
-) {
+  VideoSortOrder activeOrder, {
+  bool includeHistory = false,
+}) {
   return showModalBottomSheet<VideoSortOrder>(
     context: context,
     isScrollControlled: true,
@@ -35,42 +36,43 @@ Future<VideoSortOrder?> showSortOrderSheet(
               ),
               const SizedBox(height: 8),
               for (final order in VideoSortOrder.values)
-                ListTile(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  leading: Icon(
-                    _iconForSortOrder(order),
-                    color: order == activeOrder
-                        ? const Color(0xFFFF2C55)
-                        : Colors.white70,
-                  ),
-                  title: Text(
-                    order.label,
-                    style: TextStyle(
+                if (includeHistory || order != VideoSortOrder.history)
+                  ListTile(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    leading: Icon(
+                      _iconForSortOrder(order),
                       color: order == activeOrder
                           ? const Color(0xFFFF2C55)
-                          : Colors.white,
-                      fontWeight: order == activeOrder
-                          ? FontWeight.w600
-                          : FontWeight.w500,
+                          : Colors.white70,
                     ),
-                  ),
-                  subtitle: Text(
-                    order.description,
-                    style: const TextStyle(
-                      color: Colors.white54,
-                      fontSize: 12,
+                    title: Text(
+                      order.label,
+                      style: TextStyle(
+                        color: order == activeOrder
+                            ? const Color(0xFFFF2C55)
+                            : Colors.white,
+                        fontWeight: order == activeOrder
+                            ? FontWeight.w600
+                            : FontWeight.w500,
+                      ),
                     ),
+                    subtitle: Text(
+                      order.description,
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 12,
+                      ),
+                    ),
+                    trailing: order == activeOrder
+                        ? const Icon(
+                            Icons.check_rounded,
+                            color: Color(0xFFFF2C55),
+                          )
+                        : null,
+                    onTap: () => Navigator.of(sheetContext).pop(order),
                   ),
-                  trailing: order == activeOrder
-                      ? const Icon(
-                          Icons.check_rounded,
-                          color: Color(0xFFFF2C55),
-                        )
-                      : null,
-                  onTap: () => Navigator.of(sheetContext).pop(order),
-                ),
             ],
           ),
         ),
@@ -81,6 +83,8 @@ Future<VideoSortOrder?> showSortOrderSheet(
 
 IconData _iconForSortOrder(VideoSortOrder order) {
   switch (order) {
+    case VideoSortOrder.history:
+      return Icons.history;
     case VideoSortOrder.date:
       return Icons.calendar_today_rounded;
     case VideoSortOrder.name:

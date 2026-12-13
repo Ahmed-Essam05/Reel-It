@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// Available sort orders for the video feed.
 enum VideoSortOrder {
+  history('history', 'Watch order', 'Most recently watched first'),
   date('date', 'Date', 'Newest videos first'),
   name('name', 'Name', 'Alphabetical (A–Z)'),
   size('size', 'Size', 'Largest files first'),
@@ -26,7 +27,8 @@ enum VideoSortOrder {
 
 /// Persists the selected [VideoSortOrder] offline using [SharedPreferences].
 class SortStore extends ChangeNotifier {
-  static const String _storageKey = 'video_sort_order';
+  SortStore({this.storageKey = 'video_sort_order'});
+  final String storageKey;
 
   VideoSortOrder _sortOrder = VideoSortOrder.date;
   SharedPreferences? _prefs;
@@ -35,8 +37,12 @@ class SortStore extends ChangeNotifier {
 
   Future<void> load() async {
     _prefs ??= await SharedPreferences.getInstance();
-    final saved = _prefs!.getString(_storageKey);
+    final saved =
+        _prefs!.getString(storageKey) ?? _prefs!.getString('video_sort_order');
     _sortOrder = VideoSortOrder.fromStorageValue(saved);
+    if (storageKey != 'video_sort_order' && !_prefs!.containsKey(storageKey)) {
+      await _persist();
+    }
     notifyListeners();
   }
 
@@ -49,6 +55,6 @@ class SortStore extends ChangeNotifier {
 
   Future<void> _persist() async {
     _prefs ??= await SharedPreferences.getInstance();
-    await _prefs!.setString(_storageKey, _sortOrder.storageValue);
+    await _prefs!.setString(storageKey, _sortOrder.storageValue);
   }
 }

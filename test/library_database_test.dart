@@ -2,13 +2,13 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
-import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/collections_store.dart';
 import 'package:tiktok_video_gallery/services/library_database.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 
 void main() {
@@ -172,6 +172,9 @@ void main() {
       await store.record('1', const Duration(seconds: 11));
       await store.record('2', const Duration(seconds: 99));
       await store.setSpeed(3);
+      await store.setAdaptiveBoost(false);
+      await store.setSeekSeconds(17);
+      await store.setFilterSaved(false);
       await store.setEdgeSeek(false);
       await store.setContinueWatching(false);
       await store.setHidden({'DCIM/Camera'});
@@ -183,6 +186,9 @@ void main() {
       expect(restored.position('1'), const Duration(seconds: 11));
       expect(restored.position('2'), const Duration(seconds: 2));
       expect(restored.speed, 3);
+      expect(restored.adaptiveBoost, isFalse);
+      expect(restored.seekSeconds, 17);
+      expect(restored.filterSaved, isFalse);
       expect(restored.edgeSeek, isFalse);
       expect(restored.continueWatching, isFalse);
       final videos = [
@@ -195,10 +201,16 @@ void main() {
             relativePath: path,
           ),
       ];
-      expect(restored.forFeed(videos), videos.skip(1));
-      expect(restored.forFeed(videos), same(restored.forFeed(videos)));
+      expect(restored.visibleVideos(videos), videos.skip(1));
+      expect(
+        restored.visibleVideos(videos),
+        same(restored.visibleVideos(videos)),
+      );
+      expect(restored.visibleVideos(videos, saved: true), videos);
+      await restored.setFilterSaved(true);
+      expect(restored.visibleVideos(videos, saved: true), videos.skip(1));
       await restored.setHidden({});
-      expect(restored.forFeed(videos), videos);
+      expect(restored.visibleVideos(videos), videos);
       await restored.forget({'1'});
       await restored.record('1', const Duration(seconds: 12));
       expect(restored.latest, '2');

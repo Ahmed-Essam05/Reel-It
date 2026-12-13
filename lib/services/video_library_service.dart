@@ -2,11 +2,11 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
-import 'package:sqflite/sqflite.dart';
 import 'package:photo_manager/photo_manager.dart';
+import 'package:sqflite/sqflite.dart';
 
-import 'sort_store.dart';
 import 'catalog_source.dart';
+import 'sort_store.dart';
 import 'video_index.dart';
 
 /// Handles Android video permission requests and local-only video discovery.
@@ -277,6 +277,8 @@ class VideoLibraryService {
 
     final sorted = List<AssetEntity>.of(videos);
     switch (sortOrder) {
+      case VideoSortOrder.history:
+        break;
       case VideoSortOrder.date:
         sorted.sort((a, b) {
           final byDate = (b.createDateSecond ?? 0).compareTo(

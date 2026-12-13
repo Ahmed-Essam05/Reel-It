@@ -35,6 +35,12 @@ class CollectionsStore extends ChangeNotifier {
     });
   }
 
+  bool Function(String id)? visibleInSaved;
+
+  int visibleCount(String name) => (_collections[name] ?? const <String>{})
+      .where(visibleInSaved ?? (_) => true)
+      .length;
+
   List<String> videoIdsFor(String collectionName) {
     final ids = _collections[collectionName];
     if (ids == null) return const <String>[];
@@ -153,23 +159,34 @@ class CollectionsStore extends ChangeNotifier {
     });
   }
 
-  Future<void> removeVideoFromCollection(
-    String collectionName,
-    String videoId,
-  ) async {
-    final list = _collections[collectionName];
+  Future<void> removeVideoFromCollection(String name, String id) =>
+      removeFromCollection(name, {id});
+
+  Future<void> removeFromCollection(String name, Set<String> ids) async {
+    final list = _collections[name];
     if (list == null) return;
-    if (list.remove(videoId)) {
-      _removeMembership(videoId);
-      notifyListeners();
-      await _persist((batch) {
-        batch.delete(
-          'members',
-          where: 'album = ? AND id = ?',
-          whereArgs: [collectionName, videoId],
-        );
-      });
+    final removed = ids.where(list.contains).toList();
+    if (removed.isEmpty) return;
+    await _persistRemoval(name, removed);
+    for (final id in removed) {
+      if (list.remove(id)) _removeMembership(id);
     }
+    notifyListeners();
+    if (_db == null) await _persist((_) {});
+  }
+
+  Future<void> _persistRemoval(String name, List<String> removed) async {
+    final db = _db;
+    if (db == null) return;
+    final batch = db.batch();
+    for (final id in removed) {
+      batch.delete(
+        'members',
+        where: 'album = ? AND id = ?',
+        whereArgs: [name, id],
+      );
+    }
+    await batch.commit(noResult: true);
   }
 
   Future<void> toggleVideoInCollection(
@@ -192,6 +209,8 @@ class CollectionsStore extends ChangeNotifier {
       await _persist((batch) {
         batch.delete('albums', where: 'name = ?', whereArgs: [collectionName]);
       });
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('album_sort_$collectionName');
     }
   }
 

@@ -1,19 +1,17 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../pages/video_feed_page.dart';
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
 import '../services/playback_store.dart';
-import '../widgets/video_selection.dart';
 import '../services/sort_store.dart';
 import '../services/video_index.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_grid_tile.dart';
-import '../widgets/video_info_sheet.dart';
-
-enum _AlbumVideoAction { info, share, like, removeFromAlbum, delete }
+import '../widgets/video_selection.dart';
 
 /// Displays videos inside either the built-in "Liked" album or a custom
 /// collection, with sorting support.
@@ -66,19 +64,36 @@ class AlbumVideosPage extends StatefulWidget {
 class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
   late VideoSortOrder _sortOrder;
   final _feedVideos = ValueNotifier<List<AssetEntity>>(const []);
+  List<String>? _watchOrder;
   List<AssetEntity> _sortedVideos = const <AssetEntity>[];
 
   @override
   void initState() {
     super.initState();
-    _sortOrder = widget.initialSortOrder;
+    _sortOrder = widget.isHistory
+        ? VideoSortOrder.history
+        : widget.initialSortOrder;
+    if (!widget.isHistory) _loadOrder();
     if (widget.isHistory) {
-      widget.playback!.history.addListener(_recomputeVideos);
+      widget.playback!.history.addListener(_historyChanged);
+    } else if (!widget.isLikedAlbum) {
+      widget.collectionsStore.addListener(_recomputeVideos);
     }
+    widget.likesStore.addListener(_likesChanged);
     widget.activeTabListenable?.addListener(_onTabChanged);
-    widget.likesStore.addListener(_recomputeVideos);
-    widget.collectionsStore.addListener(_recomputeVideos);
     _recomputeVideos();
+  }
+
+  void _historyChanged() {
+    if (_watchOrder == null) _recomputeVideos();
+  }
+
+  void _likesChanged() {
+    if (widget.isLikedAlbum) {
+      _recomputeVideos();
+    } else {
+      setState(() {}); // Only the heart badges changed.
+    }
   }
 
   @override
@@ -104,12 +119,27 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
   void dispose() {
     widget.activeTabListenable?.removeListener(_onTabChanged);
     if (widget.isHistory) {
-      widget.playback!.history.removeListener(_recomputeVideos);
+      widget.playback!.history.removeListener(_historyChanged);
+    } else if (!widget.isLikedAlbum) {
+      widget.collectionsStore.removeListener(_recomputeVideos);
     }
-    widget.likesStore.removeListener(_recomputeVideos);
-    widget.collectionsStore.removeListener(_recomputeVideos);
+    widget.likesStore.removeListener(_likesChanged);
     _feedVideos.dispose();
     super.dispose();
+  }
+
+  String get _sortKey =>
+      widget.isLikedAlbum ? 'liked_sort' : 'album_sort_${widget.title}';
+  bool _userSorted = false;
+
+  Future<void> _loadOrder() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_sortKey);
+    if (!mounted || _userSorted || saved == null) return;
+    final order = VideoSortOrder.fromStorageValue(saved);
+    if (order == _sortOrder || order == VideoSortOrder.history) return;
+    _sortOrder = order;
+    await _recomputeVideos(reordered: true);
   }
 
   bool _dirty = false;
@@ -121,7 +151,7 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
     }
   }
 
-  Future<void> _recomputeVideos() async {
+  Future<void> _recomputeVideos({bool reordered = false}) async {
     final request = ++_request;
     final active = widget.activeTabListenable;
     if (active != null && active.value != widget.tabIndex) {
@@ -129,33 +159,65 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
       return;
     }
     _dirty = false;
-    if (widget.isHistory) {
-      final index = VideoIndex(widget.allVideos);
-      setState(
-        () => _sortedVideos = widget.playback!.recent
-            .map((id) => index[id])
-            .whereType<AssetEntity>()
-            .toList(),
-      );
-      return;
+    final index = VideoIndex(widget.allVideos);
+    final raw = widget.isHistory
+        ? (_watchOrder ?? widget.playback!.recent)
+              .map((id) => index[id])
+              .whereType<AssetEntity>()
+              .toList()
+        : index
+              .inCatalogOrder(
+                widget.isLikedAlbum
+                    ? widget.likesStore.likedIds
+                    : widget.collectionsStore.videoIdsFor(widget.title),
+              )
+              .toList();
+    final List<AssetEntity> sorted;
+    if (_sortOrder == VideoSortOrder.history) {
+      sorted = raw;
+    } else if (_sortOrder == VideoSortOrder.random &&
+        !reordered &&
+        _sortedVideos.isNotEmpty) {
+      final byId = {for (final video in raw) video.id: video};
+      sorted = [
+        for (final old in _sortedVideos)
+          if (byId.remove(old.id) case final AssetEntity video) video,
+        ...(byId.values.toList()..shuffle()),
+      ];
+    } else {
+      sorted = await widget.sortVideos(raw, _sortOrder);
     }
-    final ids = widget.isLikedAlbum
-        ? widget.likesStore.likedIds
-        : widget.collectionsStore.videoIdsFor(widget.title);
-    final raw = VideoIndex(widget.allVideos).inCatalogOrder(ids).toList();
-    final sorted = await widget.sortVideos(raw, _sortOrder);
     if (!mounted || request != _request) return;
     setState(() => _sortedVideos = sorted);
+    // Keep watch order stable while swiping through history.
+    if (reordered && _feedVideos.value.isNotEmpty) _feedVideos.value = sorted;
+  }
+
+  Future<void> _selectOrder(VideoSortOrder order) async {
+    _userSorted = true;
+    setState(() => _sortOrder = order);
+    await _recomputeVideos(reordered: true);
+    if (!widget.isHistory && mounted) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_sortKey, _sortOrder.storageValue);
+    }
   }
 
   Future<void> _openSortSheet() async {
-    final selected = await showSortOrderSheet(context, _sortOrder);
-    if (selected == null || selected == _sortOrder) return;
-    setState(() => _sortOrder = selected);
-    await _recomputeVideos();
+    final selected = await showSortOrderSheet(
+      context,
+      _sortOrder,
+      includeHistory: widget.isHistory,
+    );
+    if (mounted && selected != null && selected != _sortOrder) {
+      await _selectOrder(selected);
+    }
   }
 
   Future<void> _openVideoAt(int index) async {
+    // Playback moves a clip to the front of history. Keep the viewer's
+    // original order available until the user returns to the grid.
+    if (widget.isHistory) _watchOrder = widget.playback!.recent.toList();
     _feedVideos.value = _sortedVideos;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -171,6 +233,9 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                 initialIndex: index,
                 isActive: isActive,
                 showBackButton: true,
+                sortOrder: _sortOrder,
+                includeHistory: widget.isHistory,
+                onSelectSortOrder: _selectOrder,
                 onOverlaysVisibilityChanged: widget.onOverlaysVisibilityChanged,
                 onShareVideo: widget.onShareVideo,
                 onRenameVideo: widget.onRenameVideo,
@@ -208,184 +273,52 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
     );
     if (!mounted) return;
     _feedVideos.value = const [];
-    widget.onOverlaysVisibilityChanged?.call(false);
-  }
-
-  Future<void> _showVideoOptions(AssetEntity asset) async {
-    final isLiked = widget.likesStore.isLiked(asset.id);
-    final title = asset.title?.isNotEmpty == true
-        ? asset.title!
-        : 'Local Video';
-
-    final action = await showModalBottomSheet<_AlbumVideoAction>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.grey.shade900,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                ListTile(
-                  leading: const Icon(
-                    Icons.info_outline_rounded,
-                    color: Colors.white,
-                  ),
-                  title: const Text(
-                    'Info',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                  onTap: () =>
-                      Navigator.of(sheetContext).pop(_AlbumVideoAction.info),
-                ),
-                if (widget.onShareVideo != null)
-                  ListTile(
-                    leading: const Icon(
-                      Icons.share_rounded,
-                      color: Colors.white,
-                    ),
-                    title: const Text(
-                      'Share',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                    onTap: () =>
-                        Navigator.of(sheetContext).pop(_AlbumVideoAction.share),
-                  ),
-                ListTile(
-                  leading: Icon(
-                    isLiked ? Icons.favorite : Icons.favorite_border,
-                    color: isLiked ? const Color(0xFFFF2C55) : Colors.white,
-                  ),
-                  title: Text(
-                    isLiked ? 'Unlike' : 'Like',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  onTap: () =>
-                      Navigator.of(sheetContext).pop(_AlbumVideoAction.like),
-                ),
-                if (!widget.isLikedAlbum && !widget.isHistory)
-                  ListTile(
-                    leading: const Icon(
-                      Icons.bookmark_remove_outlined,
-                      color: Colors.white,
-                    ),
-                    title: const Text(
-                      'Remove from collection',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                    onTap: () =>
-                        Navigator.of(sheetContext)
-                            .pop(_AlbumVideoAction.removeFromAlbum),
-                  ),
-                if (widget.onDeleteVideo != null)
-                  ListTile(
-                    leading: const Icon(
-                      Icons.delete_outline_rounded,
-                      color: Color(0xFFFF2C55),
-                    ),
-                    title: const Text(
-                      'Delete',
-                      style: TextStyle(color: Color(0xFFFF2C55)),
-                    ),
-                    onTap: () =>
-                        Navigator.of(sheetContext)
-                            .pop(_AlbumVideoAction.delete),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-
-    if (!mounted || action == null) return;
-
-    switch (action) {
-      case _AlbumVideoAction.info:
-        await showVideoInfoSheet(
-          context,
-          asset,
-          onRenameVideo: widget.onRenameVideo,
-        );
-      case _AlbumVideoAction.share:
-        final ok = await widget.onShareVideo!(asset);
-        if (!ok && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Could not share video.')),
-          );
-        }
-      case _AlbumVideoAction.like:
-        await widget.likesStore.toggleLike(asset.id);
-      case _AlbumVideoAction.removeFromAlbum:
-        await widget.collectionsStore.removeVideoFromCollection(
-          widget.title,
-          asset.id,
-        );
-      case _AlbumVideoAction.delete:
-        final confirmed = await confirmDeleteVideo(context, asset);
-        if (!confirmed || !mounted) return;
-        final deleted = await widget.onDeleteVideo!(asset);
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              deleted ? 'Video deleted.' : 'Could not delete video.',
-            ),
-          ),
-        );
+    if (widget.isHistory) {
+      _watchOrder = null;
+      _recomputeVideos();
     }
+    widget.onOverlaysVisibilityChanged?.call(false);
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        automaticallyImplyLeading: !selecting,
-        titleSpacing: selecting ? 0 : null,
-        title: selecting
-            ? selectionBar(
-                _sortedVideos,
-                widget.collectionsStore,
-                widget.batch!,
-              )
-            : Text(
+      appBar: selecting
+          ? PreferredSize(
+              preferredSize: const Size.fromHeight(96),
+              child: SafeArea(
+                bottom: false,
+                child: selectionBar(
+                  _sortedVideos,
+                  widget.collectionsStore,
+                  widget.batch,
+                  onRename: widget.onRenameVideo,
+                  liked: widget.isLikedAlbum,
+                  onRemove: widget.isHistory
+                      ? null
+                      : widget.isLikedAlbum
+                      ? widget.likesStore.removeMany
+                      : (ids) => widget.collectionsStore.removeFromCollection(
+                          widget.title,
+                          ids,
+                        ),
+                ),
+              ),
+            )
+          : AppBar(
+              backgroundColor: Colors.black,
+              foregroundColor: Colors.white,
+              title: Text(
                 widget.title,
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
-        actions: selecting
-            ? const []
-            : [
-                if (widget.batch != null)
+              actions: [
+                if (widget.isHistory)
                   IconButton(
-                    tooltip: 'Select videos',
-                    onPressed: _sortedVideos.isEmpty ? null : startSelection,
-                    icon: const Icon(Icons.checklist_rounded),
+                    tooltip: 'Sort history',
+                    icon: const Icon(Icons.sort),
+                    onPressed: _openSortSheet,
                   ),
                 if (widget.isHistory)
                   IconButton(
@@ -440,7 +373,7 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                     ),
                   ),
               ],
-      ),
+            ),
       body: _sortedVideos.isEmpty
           ? Center(
               child: Padding(
@@ -506,9 +439,7 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                   onTap: selecting
                       ? () => toggleSelection(asset.id)
                       : () => _openVideoAt(index),
-                  onLongPress: selecting
-                      ? null
-                      : () => _showVideoOptions(asset),
+                  onLongPress: () => startSelection(asset.id),
                 );
               },
             ),

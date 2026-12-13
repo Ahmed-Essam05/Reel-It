@@ -2,14 +2,15 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tiktok_video_gallery/services/playback_store.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tiktok_video_gallery/pages/video_feed_page.dart';
 import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/playback_store.dart';
+import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/widgets/video_feed_item.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
@@ -26,6 +27,7 @@ class _Players extends VideoPlayerPlatform {
   final released = <int>[];
   final events = <StreamController<VideoEvent>>[];
   final seeks = <Duration>[];
+  final rates = <double>[];
 
   @override
   Future<void> init() async {}
@@ -63,7 +65,8 @@ class _Players extends VideoPlayerPlatform {
   @override
   Future<void> pause(int playerId) async {}
   @override
-  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+  Future<void> setPlaybackSpeed(int playerId, double speed) async =>
+      rates.add(speed);
   @override
   Future<void> seekTo(int playerId, Duration position) async =>
       seeks.add(position);
@@ -75,6 +78,293 @@ class _Players extends VideoPlayerPlatform {
 }
 
 void main() {
+  group('player recovery', () {
+    late _Players players;
+    late _MemoryPlayback store;
+    final item = find.byType(VideoFeedItem);
+    setUp(() {
+      final previous = VideoPlayerPlatform.instance;
+      players = _Players();
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      store = _MemoryPlayback();
+    });
+
+    Future<void> open(
+      WidgetTester tester, {
+      Future<bool> Function(AssetEntity)? onDelete,
+    }) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: [_Video('1', 'clip')],
+              playback: store,
+              likesStore: LikesStore(),
+              onDeleteVideo: onDelete,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      players.ready(0);
+      await tester.pump();
+    }
+
+    for (final paused in [false, true]) {
+      testWidgets(
+        'canceling Android deletion preserves paused=$paused on the replacement player',
+        (tester) async {
+          final result = Completer<bool>();
+          await open(tester, onDelete: (_) => result.future);
+          if (paused) {
+            await tester.tap(item);
+            await tester.pump(const Duration(milliseconds: 400));
+          }
+          await tester.tap(find.text('Delete'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Delete').last);
+          await tester.pumpAndSettle();
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          await tester.pump();
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump();
+          expect(players.released, [0]);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pump();
+          players.ready(1);
+          await tester.pump();
+          final replacement = tester.widget<VideoFeedItem>(item).controller!;
+          expect(replacement.value.isPlaying, isFalse);
+          result.complete(false);
+          await tester.pump();
+          expect(replacement.value.isPlaying, !paused);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+    }
+
+    testWidgets(
+      'decoder error keeps the checkpoint and retry resumes playback',
+      (tester) async {
+        await open(tester);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump(const Duration(seconds: 5));
+        const position = Duration(seconds: 3);
+        expect(store.position('1'), position);
+        players.events.first.addError(
+          PlatformException(code: 'VideoError', message: 'decoder failed'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 6));
+        expect(store.position('1'), position);
+        await tester.tap(find.text('Video unavailable. Retry'));
+        await tester.pump(const Duration(milliseconds: 400));
+        players.ready(1);
+        await tester.pump();
+        expect(players.seeks.last, position);
+        expect(
+          tester.widget<VideoFeedItem>(item).controller!.value.isPlaying,
+          isTrue,
+        );
+        expect(find.textContaining('Retry'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  });
+
+  testWidgets(
+    'every boost reaches the player and restores playing and paused state',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final store = _MemoryPlayback();
+      await store.loadPreferences();
+      final players = _Players();
+      final previous = VideoPlayerPlatform.instance;
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final likes = LikesStore();
+      final rates = <double, double>{0.5: 2, 1: 2, 1.5: 2, 2: 3, 3: 4};
+      for (final entry in rates.entries) {
+        store.speed = entry.key;
+        final id = players.created.length;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VideoFeedPage(
+                key: ValueKey(entry.key),
+                videos: [_Video('81', 'speed')],
+                playback: store,
+                likesStore: likes,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        players.ready(id);
+        await tester.pump();
+        final item = find.byType(VideoFeedItem);
+        final controller = tester.widget<VideoFeedItem>(item).controller!;
+        for (final playing in [true, false]) {
+          if (!playing) {
+            await tester.tap(item);
+            await tester.pump(const Duration(milliseconds: 400));
+          }
+          expect(controller.value.isPlaying, playing);
+          expect(controller.value.playbackSpeed, entry.key);
+          final press = await tester.startGesture(tester.getCenter(item));
+          await tester.pump(const Duration(milliseconds: 600));
+          expect(controller.value.isPlaying, isTrue);
+          expect(players.rates.last, entry.value);
+          expect(find.text('${speedLabel(entry.value)} Speed'), findsOneWidget);
+          expect(find.text(speedLabel(entry.key)), findsNothing);
+          await press.up();
+          await tester.pump();
+          expect(controller.value.isPlaying, playing);
+          expect(controller.value.playbackSpeed, entry.key);
+          expect(find.text(speedLabel(entry.key)), findsOneWidget);
+          if (playing) expect(players.rates.last, entry.key);
+        }
+      }
+      await store.setAdaptiveBoost(false);
+      await tester.pump();
+      await tester.longPress(find.byType(VideoFeedItem));
+      await tester.pump();
+      final current = tester.widget<VideoFeedItem>(find.byType(VideoFeedItem));
+      expect(current.controller!.value.isPlaying, isFalse);
+      expect(current.controller!.value.playbackSpeed, 3);
+      expect(current.boosting, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'edge gestures use the chosen duration and feedback in both directions',
+    (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final players = _Players();
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      SharedPreferences.setMockInitialValues({});
+      final store = _MemoryPlayback();
+      await store.loadPreferences();
+      final likes = LikesStore();
+      await likes.load();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: [_Video('90', 'seek')],
+              playback: store,
+              likesStore: likes,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      players.ready(0);
+      await tester.pump();
+      final item = find.byType(VideoFeedItem);
+      final controller = tester.widget<VideoFeedItem>(item).controller!;
+      await tester.tap(item);
+      await tester.pump(const Duration(milliseconds: 400));
+      await controller.seekTo(const Duration(seconds: 20));
+      Future<void> twice(double x) async {
+        final target = Offset(x, 140);
+        await tester.tapAt(target);
+        await tester.pump(const Duration(milliseconds: 70));
+        await tester.tapAt(target);
+        await tester.pump();
+      }
+
+      for (final seconds in [5, 10, 17]) {
+        await store.setSeekSeconds(seconds);
+        await tester.pump();
+        await twice(740);
+        expect(find.text('+$seconds s'), findsOneWidget);
+        expect(players.seeks.last, Duration(seconds: 20 + seconds));
+        await tester.pump(const Duration(milliseconds: 600));
+        await twice(55);
+        expect(find.text('−$seconds s'), findsOneWidget);
+        expect(players.seeks.last, const Duration(seconds: 20));
+        await tester.pump(const Duration(milliseconds: 600));
+      }
+      final seeks = players.seeks.length;
+      expect(likes.count, 0);
+      await twice(400);
+      expect(likes.isLiked('90'), isTrue);
+      await likes.remove('90');
+      await store.setEdgeSeek(false);
+      await tester.pump(const Duration(milliseconds: 600));
+      await twice(55);
+      expect(likes.isLiked('90'), isTrue);
+      expect(players.seeks, hasLength(seeks));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'swiping a long feed keeps only the current and adjacent players',
+    (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final players = _Players();
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      const count = 20;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: [for (var i = 0; i < count; i++) _Video('$i', 'clip$i')],
+              likesStore: LikesStore(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      players.ready(0);
+      await tester.pump();
+      players.ready(1);
+      await tester.pump();
+      Future<void> finishReleases() async {
+        // The platform dispose call follows asynchronous stream cancellation.
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+      }
+
+      for (var i = 1; i < count; i++) {
+        await tester.drag(find.byType(PageView), const Offset(0, -460));
+        await tester.pumpAndSettle();
+        if (i + 1 < count) {
+          players.ready(i + 1);
+          await tester.pump();
+        }
+        await finishReleases();
+        expect(
+          players.created.length - players.released.length,
+          lessThanOrEqualTo(3),
+        );
+        expect(
+          tester
+              .widget<VideoFeedItem>(find.byKey(ValueKey('$i')))
+              .controller!
+              .value
+              .isPlaying,
+          isTrue,
+        );
+      }
+      expect(players.created, hasLength(count));
+      await tester.pumpWidget(const SizedBox());
+      await finishReleases();
+      expect(players.released.toSet(), hasLength(count));
+    },
+  );
+
   testWidgets(
     'a pause lasts only until the next swipe and 2x temporarily plays',
     (tester) async {
@@ -121,7 +411,7 @@ void main() {
 
       final press = await tester.startGesture(tester.getCenter(item));
       await tester.pump(const Duration(milliseconds: 600));
-      expect(find.text('2x Speed'), findsOneWidget);
+      expect(find.text('2× Speed'), findsOneWidget);
       expect(icon, findsNothing);
       expect(player.value.isPlaying, isTrue);
       expect(player.value.playbackSpeed, 2);
@@ -373,12 +663,155 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+  testWidgets(
+    'two fingers toggle persistent fullscreen without pausing, seeking or liking',
+    (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final players = _Players();
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      SharedPreferences.setMockInitialValues({'seek_seconds': 17});
+      final store = _MemoryPlayback()..speed = 3;
+      await store.loadPreferences();
+      final likes = LikesStore();
+      final visibility = <bool>[];
+      final systemBars = <bool>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        if (call.method == 'fullscreen') systemBars.add(call.arguments as bool);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: [_Video('31', 'test'), _Video('32', 'next')],
+              playback: store,
+              likesStore: likes,
+              onOverlaysVisibilityChanged: visibility.add,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      players.ready(0);
+      await tester.pump();
+      players.ready(1);
+      await tester.pump();
+      final first = find.byKey(const ValueKey('31'));
+      final player = tester.widget<VideoFeedItem>(first).controller!;
+      final hold = await tester.startGesture(tester.getCenter(first));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(player.value.playbackSpeed, 4);
+      expect(find.text('4× Speed'), findsOneWidget);
+      expect(find.text('3×'), findsNothing);
+      await hold.up();
+      await tester.pump();
+      expect(player.value.playbackSpeed, 3);
+      Future<void> twoFingers({bool pinch = false}) async {
+        final a = await tester.startGesture(const Offset(260, 300), pointer: 1);
+        final b = await tester.startGesture(const Offset(470, 300), pointer: 2);
+        if (pinch) {
+          await a.moveBy(const Offset(7, 0));
+          await b.moveBy(const Offset(-7, 0));
+        }
+        await a.up();
+        await b.up();
+        await tester.pump(const Duration(milliseconds: 400));
+      }
+
+      await twoFingers(pinch: true);
+      expect(visibility, isEmpty);
+      await twoFingers();
+      expect(visibility, [true]);
+      expect(systemBars, [true]);
+      await tester.pump(const Duration(seconds: 7));
+      expect(tester.widget<VideoFeedItem>(first).hideOverlays, isTrue);
+      expect(find.byTooltip('Mute').hitTestable(), findsNothing);
+      expect(find.text('Info').hitTestable(), findsNothing);
+      expect(player.value.isPlaying, isTrue);
+      expect(likes.count, 0);
+      expect(players.seeks, isEmpty);
+      await tester.tap(first);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(player.value.isPlaying, isFalse);
+      await player.seekTo(const Duration(seconds: 5));
+      await tester.tapAt(const Offset(742, 170));
+      await tester.pump(const Duration(milliseconds: 70));
+      await tester.tapAt(const Offset(742, 170));
+      await tester.pump();
+      expect(players.seeks.last, const Duration(seconds: 22));
+      await tester.drag(first, const Offset(0, -450));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<VideoFeedItem>(find.byKey(const ValueKey('32')))
+            .hideOverlays,
+        isTrue,
+      );
+      await twoFingers();
+      expect(visibility, [true, false]);
+      expect(systemBars, [true, false]);
+      await twoFingers();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(systemBars, [true, false, true, false]);
+    },
+  );
+
+  testWidgets('sorting retains current controller, position and manual pause', (
+    tester,
+  ) async {
+    final previous = VideoPlayerPlatform.instance;
+    final players = _Players();
+    VideoPlayerPlatform.instance = players;
+    addTearDown(() => VideoPlayerPlatform.instance = previous);
+    final likes = LikesStore();
+    final a = _Video('41', 'two');
+    final b = _Video('42', 'one');
+    Future<void> show(bool sorted) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: sorted ? [b, a] : [a, b],
+              likesStore: likes,
+              sortOrder: sorted ? VideoSortOrder.name : VideoSortOrder.date,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await show(false);
+    players.ready(0);
+    await tester.pump();
+    players.ready(1);
+    await tester.pump();
+    final first = find.byKey(const ValueKey('41'));
+    final player = tester.widget<VideoFeedItem>(first).controller!;
+    await tester.tap(first);
+    await tester.pump(const Duration(milliseconds: 400));
+    await player.seekTo(const Duration(seconds: 15));
+    await show(true);
+    await tester.pumpAndSettle();
+    expect(tester.widget<VideoFeedItem>(first).controller, same(player));
+    expect(tester.getCenter(first), const Offset(400, 300));
+    expect(player.value.position, const Duration(seconds: 15));
+    expect(player.value.isPlaying, isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
 }
 
 class _MemoryPlayback extends PlaybackStore {
   final log = <String, Duration>{};
   @override
-  double get speed => 1.5;
+  double speed = 1.5;
+
   @override
   String? get latest => log.isEmpty ? null : log.keys.last;
   @override

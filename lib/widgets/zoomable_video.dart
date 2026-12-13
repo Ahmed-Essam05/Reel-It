@@ -22,12 +22,16 @@ class ZoomableVideo extends StatefulWidget {
     required this.child,
     required this.aspectRatio,
     required this.hideOverlays,
+    required this.onTwoFingerTap,
     this.onZoomChanged,
+    this.canZoom = true,
   });
 
   final Widget child;
   final double aspectRatio;
   final bool hideOverlays;
+  final bool canZoom;
+  final VoidCallback onTwoFingerTap;
   final ValueChanged<bool>? onZoomChanged;
 
   @override
@@ -35,6 +39,58 @@ class ZoomableVideo extends StatefulWidget {
 }
 
 class _ZoomableVideoState extends State<ZoomableVideo> {
+  // The pinch recognizer owns both pointers in Flutter's gesture arena.
+  // Only a short overlapping pair with no significant motion is a tap.
+  final _touches = <int, Offset>{};
+  final _positions = <int, Offset>{};
+  Duration _firstDown = Duration.zero;
+  bool _possibleTap = false;
+  bool _paired = false;
+
+  void _down(PointerDownEvent event) {
+    if (_touches.isEmpty) {
+      _firstDown = event.timeStamp;
+      _possibleTap = true;
+      _paired = false;
+    } else if (_paired || (event.timeStamp - _firstDown).inMilliseconds > 175) {
+      _possibleTap = false;
+    } else {
+      _paired = true;
+    }
+    _touches[event.pointer] = event.localPosition;
+    _positions[event.pointer] = event.localPosition;
+  }
+
+  void _move(PointerEvent event) {
+    if (!_possibleTap) return;
+    final start = _touches[event.pointer];
+    if (start != null && (event.localPosition - start).distance > 9) {
+      _possibleTap = false;
+      return;
+    }
+    _positions[event.pointer] = event.localPosition;
+    // A small pinch can move each finger less than the tap tolerance
+    // while changing their separation by much more.
+    if (_touches.length == 2) {
+      final initial = _touches.values.first - _touches.values.last;
+      final current = _positions.values.first - _positions.values.last;
+      if ((current - initial).distance > 9) _possibleTap = false;
+    }
+  }
+
+  void _up(PointerEvent event) {
+    _move(event);
+    if (event is PointerCancelEvent) _possibleTap = false;
+    _touches.remove(event.pointer);
+    _positions.remove(event.pointer);
+    if (_touches.isNotEmpty) return;
+    if (_paired &&
+        _possibleTap &&
+        (event.timeStamp - _firstDown).inMilliseconds <= 320) {
+      widget.onTwoFingerTap();
+    }
+  }
+
   double _scale = 1;
   double _startScale = 1;
   Offset _offset = Offset.zero;
@@ -54,60 +110,70 @@ class _ZoomableVideoState extends State<ZoomableVideo> {
         return Stack(
           fit: StackFit.expand,
           children: [
-            RawGestureDetector(
-              behavior: HitTestBehavior.opaque,
-              gestures: {
-                _PinchRecognizer:
-                    GestureRecognizerFactoryWithHandlers<_PinchRecognizer>(
-                      _PinchRecognizer.new,
-                      (recognizer) {
-                        recognizer
-                          ..zoomed = _scale > 1
-                          ..onStart = (details) {
-                            _startScale = _scale;
-                            _anchor =
-                                (details.localFocalPoint - center - _offset) /
-                                _scale;
-                          }
-                          ..onUpdate = (details) {
-                            final scale = (_startScale * details.scale).clamp(
-                              1.0,
-                              5.0,
-                            );
-                            final offset =
-                                details.localFocalPoint -
-                                center -
-                                _anchor * scale;
-                            final dx =
-                                (video.width * scale - size.width).clamp(
-                                  0.0,
-                                  double.infinity,
-                                ) /
-                                2;
-                            final dy =
-                                (video.height * scale - size.height).clamp(
-                                  0.0,
-                                  double.infinity,
-                                ) /
-                                2;
-                            if ((_scale > 1) != (scale > 1)) {
-                              widget.onZoomChanged?.call(scale > 1);
+            Listener(
+              onPointerDown: _down,
+              onPointerMove: _move,
+              onPointerCancel: _up,
+              onPointerUp: _up,
+              child: RawGestureDetector(
+                behavior: HitTestBehavior.opaque,
+                gestures: {
+                  _PinchRecognizer:
+                      GestureRecognizerFactoryWithHandlers<_PinchRecognizer>(
+                        _PinchRecognizer.new,
+                        (recognizer) {
+                          recognizer
+                            ..zoomed = _scale > 1
+                            ..onStart = (details) {
+                              _startScale = _scale;
+                              _anchor =
+                                  (details.localFocalPoint - center - _offset) /
+                                  _scale;
                             }
-                            setState(() {
-                              _scale = scale;
-                              _offset = Offset(
-                                offset.dx.clamp(-dx, dx),
-                                offset.dy.clamp(-dy, dy),
+                            ..onUpdate = (details) {
+                              if (!widget.canZoom ||
+                                  (_paired && _possibleTap)) {
+                                return;
+                              }
+                              final scale = (_startScale * details.scale).clamp(
+                                1.0,
+                                5.0,
                               );
-                            });
-                          };
-                      },
-                    ),
-              },
-              child: ClipRect(
-                child: Transform.translate(
-                  offset: _offset,
-                  child: Transform.scale(scale: _scale, child: widget.child),
+                              final offset =
+                                  details.localFocalPoint -
+                                  center -
+                                  _anchor * scale;
+                              final dx =
+                                  (video.width * scale - size.width).clamp(
+                                    0.0,
+                                    double.infinity,
+                                  ) /
+                                  2;
+                              final dy =
+                                  (video.height * scale - size.height).clamp(
+                                    0.0,
+                                    double.infinity,
+                                  ) /
+                                  2;
+                              if ((_scale > 1) != (scale > 1)) {
+                                widget.onZoomChanged?.call(scale > 1);
+                              }
+                              setState(() {
+                                _scale = scale;
+                                _offset = Offset(
+                                  offset.dx.clamp(-dx, dx),
+                                  offset.dy.clamp(-dy, dy),
+                                );
+                              });
+                            };
+                        },
+                      ),
+                },
+                child: ClipRect(
+                  child: Transform.translate(
+                    offset: _offset,
+                    child: Transform.scale(scale: _scale, child: widget.child),
+                  ),
                 ),
               ),
             ),

@@ -1,10 +1,10 @@
-# Reel It • Optional photo support
+# Reel gallery • Optional photo support
 
 ## Assignment
 
 Implement this update end to end in the existing Android Flutter app. Use this document as the product brief, including the acceptance checks at the end. Read the working tree and README first. Preserve existing work, including untracked source and tests. Implement the feature, update the README, run the checks, and report the results and any remaining device limitations.
 
-**Reel It stays video-first.** A new or upgrading user gets the existing offline video experience until they turn on **Include photos**. Keep the Home, Feed and Saved tabs, dark styling, pink accents, existing animations and local storage. Keep network access, accounts, analytics and cloud services out of scope. Use indexed device media only.
+**Reel gallery stays video-first.** A new or upgrading user gets the existing offline video experience until they turn on **Include photos**. Keep the Home, Feed and Saved tabs, dark styling, pink accents, existing animations and local storage. Keep network access, accounts, analytics and cloud services out of scope. Use indexed device media only.
 
 A user should be able to browse **All** by newest on Home, watch **Videos** in random order on Feed, and save a picture and a clip to the same trip collection. Liking them puts each in its own built-in album. Switching off photos hides the picture everywhere. Switching photos back on makes that picture available in both its collection and Liked Photos again.
 
@@ -55,20 +55,21 @@ Use one vertical feed shell with separate photo and video renderers. Reuse the h
 | Input | Photo | Video |
 | --- | --- | --- |
 | Single tap with controls visible | Enter persistent fullscreen | Pause or resume |
-| Single tap with controls hidden | Restore controls | Restore controls without changing playback |
-| Double tap | Like once with heart burst | Same existing behavior |
+| Single tap with controls hidden | Restore controls | Pause or resume while keeping controls hidden |
+| Two-finger tap | Keep the single-tap photo gesture | Toggle fullscreen |
+| Double tap | Like once with heart burst | Like in the center, seek by the configured interval at the edges when enabled |
 | Heart button | Toggle like | Toggle like |
 | Vertical swipe at normal scale | Previous or next item | Previous or next item |
 | Pinch and drag | Zoom and pan | Preserve current behavior |
-| Long press | Open quick actions | Play at 2× while held, then restore prior state |
+| Long press | Open quick actions | Use the existing adaptive speed boost when enabled, then restore prior state |
 
 ### Persistent fullscreen
 
-Track a user-hidden state on the viewer, separate from the existing video inactivity timer. A photo tap hides the header, media selector, caption, buttons, back button, bottom navigation and Android status and navigation bars. Only the media and its background remain. Hidden controls must not intercept gestures.
+Share the existing manual fullscreen state across both media types. A photo tap hides the header, media selector, caption, buttons, back button, bottom navigation and Android status and navigation bars. Only the media and its background remain. Hidden controls must not intercept gestures.
 
-**The state survives every swipe**, including photo → video → photo, slideshow advances, loading, list refreshes and like updates. Only another single tap restores the controls while browsing. A double tap may briefly animate the heart. A requested sheet may appear temporarily. Neither exits fullscreen. Do not let a timer, page change or completed player initialization reveal controls. Keep Android's normal transient edge gestures available. Restore normal system UI when leaving the viewer and reapply the active viewer's state on return. See [Android immersive mode](https://developer.android.com/develop/ui/views/layout/immersive).
+**The state survives every swipe**, including photo → video → photo, slideshow advances, loading, list refreshes and like updates. Restore controls with a single tap on a photo or a two-finger tap on a video. A double tap may briefly animate the heart. A requested sheet may appear temporarily. Neither exits fullscreen. Do not let a timer, page change or completed player initialization reveal controls. Keep Android's normal transient edge gestures available. Restore normal system UI when leaving the viewer and reapply the active viewer's state on return. See [Android immersive mode](https://developer.android.com/develop/ui/views/layout/immersive).
 
-Photos use manual visibility. Videos retain the current five-second inactivity behavior outside user-hidden mode. Preserve playback looping, swipe-away pause reset, mute, scrubber and frame preview, hold-for-speed, retry and foreground handling. Pause the outgoing video immediately when a photo becomes current. Never play audio behind a photo. Show sound, speed, duration, seek and pause controls only for videos.
+Keep visibility manual for photos and videos. Preserve playback looping, swipe-away pause reset, mute, scrubber and frame preview, hold-for-speed, retry and foreground handling. Pause the outgoing video immediately when a photo becomes current. Never play audio behind a photo. Show sound, speed, duration, seek and pause controls only for videos.
 
 ### Rendering and zoom
 
@@ -88,7 +89,7 @@ The **proposed default** limits automatic advance to photo-only viewers, includi
 - Use one heart interaction. Route likes by actual asset type even in All or a mixed collection. Unliking removes only the like. The save sheet manages custom collections independently.
 - Every custom collection, including existing ones, accepts both types together without a creation-time type choice. Give each its own persisted Videos / Photos / All filter and sort. Default to All when photos are available. Use neutral item counts for mixed albums. Derive covers and counts from visible, accessible members. Keep empty collections usable.
 - Preserve create, save to multiple collections, remove from this collection and delete collection. Deleting a collection leaves device files and likes intact. Reserve built-in names for new collections case-insensitively. Preserve and distinguish any preexisting custom album with a colliding name.
-- On grid long press and in the viewer, provide Info, Share, Save, Like/Unlike and Delete, plus Remove from collection where applicable. Keep liked badges on grid thumbnails and duration badges only on videos.
+- Keep long-press selection on grids, with Info for one item and bulk actions for Share, Save, Delete, Remove from collection or Unlike where applicable. Keep Info, Share, Save, Like/Unlike and Delete available in the viewer. Preserve hidden-folder filtering and the Saved exception. Keep liked badges on grid thumbnails and duration badges only on videos.
 - Photo Info shows filename, date, folder, resolution, size and format, with Rename and **Set as wallpaper**. Preserve the original extension, dotted names and Arabic/RTL input. Refresh metadata, affected sort order and open viewers after rename.
 - Use Android's [WallpaperManager.getCropAndSetWallpaperIntent](https://developer.android.com/reference/android/app/WallpaperManager#getCropAndSetWallpaperIntent(android.net.Uri)) with a readable photo content URI. Let the user preview, crop, apply or cancel in the system UI. Handle unsupported devices and unavailable images gracefully. Never overwrite the original or claim success on cancellation.
 - Use the correct image or video URI and MIME type for native sharing and edits. Preserve the current media-management flow. Require in-app confirmation for device deletion and honor Android approval or cancellation. Do not retry a cancelled operation through a different deletion path. Only after confirmed success, remove that exact asset from the catalog, caches, likes, memberships and open views. Advance safely or close an empty nested viewer.
@@ -99,18 +100,18 @@ This brief assumes the working tree with the SQLite and catalog performance upda
 
 | Area | Files and changes |
 | --- | --- |
-| Shell and settings | `lib/main.dart`, `lib/services/sort_store.dart`, `lib/pages/permission_gate_page.dart`. Replace the single shared sorted list with a canonical catalog and independent derived views. Add a settings page and store. Keep nested navigation and tab lifecycle intact. |
+| Shell and settings | `lib/main.dart`, `lib/services/sort_store.dart`, `lib/pages/permission_gate_page.dart`. Extend the existing catalog, independent Home and Feed views, Settings page and playback preferences. Keep nested navigation and tab lifecycle intact. |
 | Catalog | `lib/services/video_library_service.dart`, `catalog_source.dart`, `video_index.dart`, `thumbnail_cache.dart` in the same directory. Generalize the native and fallback paths. Remove the hardcoded video `typeInt: 2` in row conversion. Carry kind, raw ID, URI or volume where applicable, MIME, folder, dimensions, dates and bytes. |
 | Persistence | `lib/services/library_database.dart`, `likes_store.dart`, `collections_store.dart`. Upgrade SQLite safely and retain incremental writes. |
 | Home and Saved | `lib/pages/home_page.dart`, `saved_library_page.dart`, `album_videos_page.dart`. Replace the single liked-album boolean with explicit album identities. Pass the correct list into nested viewers. |
-| Feed | `lib/pages/video_feed_page.dart`, `lib/widgets/video_feed_item.dart`. Add a photo renderer, share actions and separate manual visibility from auto-hide. Review `_onPageChanged`, `_revealOverlays`, lifecycle callbacks and `_syncControllersAround`. |
+| Feed | `lib/pages/video_feed_page.dart`, `lib/widgets/video_feed_item.dart`. Add a photo renderer, share actions and preserve manual visibility. Review `_onPageChanged`, `_toggleFullscreen`, lifecycle callbacks and `_syncControllersAround`. |
 | Widgets | Under `lib/widgets/`, adapt `video_grid_tile.dart`, `video_info_sheet.dart`, `save_collection_sheet.dart` and `sort_order_sheet.dart`. Update user-facing video-only wording where needed. |
 | Android | `android/app/src/main/AndroidManifest.xml` and `android/app/src/main/kotlin/com/example/tiktok_video_gallery/` containing `CatalogReader.kt` and `MainActivity.kt`. Update discovery, ID reconciliation, sizes, rename, delete, share and wallpaper. Keep frame extraction video-only. |
 
 ### Data integrity and performance
 
 1. Use a stable media key that distinguishes photo and video IDs. Include volume identity if necessary for the chosen query scheme. Keep raw platform IDs separate. Use the same key in indexes, caches, pending requests, widget keys, likes, album members, current positions and action callbacks. A photo and video with the same numeric ID must remain independent.
-2. Migrate the existing version 1 `reel_it.db` transactionally. Treat old likes and members as videos. Preserve albums, order and empty albums. Rebuild disposable metadata if needed. Handle fresh installs and the existing one-time import from `liked_video_ids` and `saved_video_collections`. Never re-import old preferences over SQLite edits. Seed missing Home and Feed sort preferences once from `video_sort_order`.
+2. Migrate the current version 2 `reel_it.db` transactionally, supporting upgrades from version 1 as well. Preserve history and pins. Treat old likes and members as videos. Preserve albums, order and empty albums. Rebuild disposable metadata if needed. Handle fresh installs and the existing one-time import from `liked_video_ids` and `saved_video_collections`. Never re-import old preferences over SQLite edits. Seed missing Home and Feed sort preferences once from `video_sort_order`.
 3. Scope catalog snapshots and delta reconciliation to the accessible media types. A video-only snapshot cannot satisfy a newly enabled photo query. Never reuse a full-access snapshot for limited access. A video ID check must never prune photos. Handle volume resets, permission changes and in-flight refreshes without reintroducing hidden media. Guard against stale results when switching modes rapidly.
 4. Preserve progressive loading, the first 60 items then batches of 512, cached size sorting, generation checks, the 16 MiB encoded thumbnail cache and lazy Saved covers. Avoid rescanning the library for each view. Keep the native cursor serialized or isolate concurrent scans. Preserve the `photo_manager` fallback for each allowed type.
 5. Keep the previous/current/next player window bounded to three pages. Only video pages may create controllers. Prioritize visible media, preload neighbors by swipe direction and release stale resources. Preserve content URI playback with file fallback. Never pass a photo into the video player or frame extractor.
@@ -121,10 +122,10 @@ Extend the current tests in `test/widget_test.dart`, `test/feed_lifecycle_test.d
 
 - [ ] Fresh install and upgrade both start video-only. Verify zero image requests or indexing while off, including after restart with Android image access already granted.
 - [ ] Test opt-in, denial, partial selection, reselection, revocation, disable during scanning and re-enable. Check inactive routes, thumbnails, counts and covers for stale photos.
-- [ ] Upgrade a populated v1 database and test legacy import separately. Reopen twice. Verify likes, names, memberships, sort migration, colliding album names and equal numeric photo/video IDs.
+- [ ] Upgrade populated v1 and v2 databases and test legacy import separately. Reopen twice. Verify likes, names, memberships, sort migration, colliding album names and equal numeric photo/video IDs.
 - [ ] Set Home to All by Date, Feed to Videos by Random and a collection to Photos by Name. Change sources, search, open a filtered item and return. Check isolation, position restoration, stable shuffle and persisted settings.
 - [ ] Like one photo and one video, save both to one album, disable photos and re-enable. Verify both Liked albums and the mixed album. Test unlike, remove, rename, cancelled deletion and successful deletion separately.
-- [ ] Hide controls on a photo, swipe across video and photo pages, wait beyond five seconds, double tap and swipe again. Controls remain hidden until a single tap. Verify normal video tap behavior afterward and restored system bars on exit.
+- [ ] Hide controls on a photo, swipe across video and photo pages, wait beyond five seconds, double tap and swipe again. Controls remain hidden until a single tap on a photo or a two-finger tap on a video. Verify normal video tap behavior afterward and restored system bars on exit.
 - [ ] Test zoom versus paging, both backgrounds, landscape and portrait images, very large files, unavailable files, slideshow timing, interruptions and screen timeout restoration.
 - [ ] Exercise true Android permission, sharing, wallpaper, rename and delete flows on available devices or emulators, covering legacy storage, API 33 and API 34+ where possible. Use disposable test files. Check cancellation and unsupported handlers.
 - [ ] Profile cold and warm startup, fast mixed swipes, repeated zoom and tab/background transitions. Compare with the video-only baseline. Check memory, dropped frames, controller count, audio leakage and cache isolation.

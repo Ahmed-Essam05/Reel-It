@@ -5,10 +5,10 @@ import 'package:photo_manager/photo_manager.dart';
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
 import '../services/playback_store.dart';
-import '../widgets/video_selection.dart';
 import '../services/sort_store.dart';
-import '../services/video_index.dart';
 import '../services/thumbnail_cache.dart';
+import '../services/video_index.dart';
+import '../widgets/video_selection.dart';
 import 'album_videos_page.dart';
 
 /// Saved tab displaying the default "Liked" album plus user-created
@@ -310,6 +310,7 @@ class _AlbumCardState extends State<_AlbumCard> {
                           ),
                         )
                       : FutureBuilder<Uint8List?>(
+                          key: ValueKey(widget.coverAsset?.id),
                           future: _thumbFuture,
                           builder: (context, snapshot) {
                             final bytes = snapshot.data;
