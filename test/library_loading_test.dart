@@ -3,9 +3,10 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
-import 'package:tiktok_video_gallery/services/video_library_service.dart';
-import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/services/catalog_source.dart';
+import 'package:tiktok_video_gallery/services/media.dart';
+import 'package:tiktok_video_gallery/services/sort_store.dart';
+import 'package:tiktok_video_gallery/services/video_library_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -103,6 +104,7 @@ void main() {
       final service = VideoLibraryService();
       final requests = <List<String>>[];
       messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        if (call.method == 'deleteMedia') throw MissingPluginException();
         expect(call.method, 'shareVideos');
         expect(call.arguments, {
           'ids': ['42', '43'],
@@ -127,4 +129,37 @@ void main() {
       expect(deleted, {for (var i = 0; i <= 500; i++) '$i'});
     },
   );
+
+  test('photo and video keys use distinct native actions and cancellation is final', () async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+      calls.add(call);
+      if (call.method == 'deleteMedia') return calls.length == 1 ? [] : ['p:9'];
+      return true;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+    );
+    final api = VideoLibraryService();
+    final image = AssetEntity(
+      id: '9',
+      typeInt: 1,
+      title: 'old.jpg',
+      width: 600,
+      height: 800,
+    );
+    expect(await api.deleteVideo(image.mediaKey), isFalse);
+    expect(calls, hasLength(1));
+    expect(await api.deleteVideos({'9', 'p:9'}), {'p:9'});
+    expect(await api.renameVideo(image, 'رحلة.١'), isTrue);
+    expect(calls.last.arguments, {'id': 'p:9', 'newName': 'رحلة.١.jpg'});
+    await api.shareVideos({'9', 'p:9'});
+    expect(calls.last.arguments, {
+      'ids': ['9', 'p:9'],
+    });
+    expect(await VideoLibraryService.wallpaper(image), isTrue);
+    expect(calls.last.arguments, 'p:9');
+  });
 }

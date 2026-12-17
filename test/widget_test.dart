@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
@@ -16,14 +17,92 @@ import 'package:tiktok_video_gallery/pages/video_feed_page.dart';
 import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/collections_store.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/media.dart';
 import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/services/video_library_service.dart';
+import 'package:tiktok_video_gallery/widgets/photo_view.dart';
 import 'package:tiktok_video_gallery/widgets/video_feed_item.dart';
 import 'package:tiktok_video_gallery/widgets/video_grid_tile.dart';
 import 'package:tiktok_video_gallery/widgets/video_selection.dart';
 
 void main() {
+  testWidgets(
+    'photo renderer fits landscape and portrait, requests detail and releases zoom',
+    (tester) async {
+      final bytes = await tester.runAsync(() async {
+        final image = await createTestImage(width: 40, height: 20);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        return data!.buffer.asUint8List();
+      });
+      final frames = <int>[];
+      final zoom = <bool>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        if (call.method == 'photoPreview') {
+          frames.add(call.arguments['size'] as int);
+          return bytes;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      final asset = AssetEntity(
+        id: '444',
+        typeInt: 1,
+        width: 12000,
+        height: 6000,
+      );
+      Future<void> show(AssetEntity item, bool blur) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: PhotoView(
+                key: ValueKey(item.mediaKey),
+                asset: item,
+                blur: blur,
+                hidden: false,
+                current: true,
+                onReady: () {},
+                onZoom: zoom.add,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+      }
+
+      await show(asset, true);
+      expect(find.byType(ImageFiltered), findsOneWidget);
+      expect(tester.widgetList<Image>(find.byType(Image)).map((a) => a.fit), [
+        BoxFit.cover,
+        BoxFit.contain,
+      ]);
+      final a = await tester.startGesture(const Offset(300, 300), pointer: 1);
+      final b = await tester.startGesture(const Offset(500, 300), pointer: 2);
+      await tester.pump();
+      await a.moveBy(const Offset(-110, 0));
+      await b.moveBy(const Offset(110, 0));
+      await tester.pump();
+      await a.up();
+      await b.up();
+      await tester.pump();
+      expect(zoom, [true]);
+      expect(frames.last, 3072);
+      await tester.tap(find.textContaining('Reset zoom'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(zoom, [true, false]);
+      await show(asset, false);
+      expect(find.byType(ImageFiltered), findsNothing);
+      await show(asset.copyWith(orientation: 90), true);
+      expect(find.byType(ImageFiltered), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets(
     'search and date viewers sort only their results and leave Home unchanged',
     (tester) async {
@@ -56,7 +135,7 @@ void main() {
               likesStore: LikesStore(),
               sortOrder: VideoSortOrder.date,
               sortVideos: VideoLibraryService().sortVideos,
-              onSelectSortOrder: (_) async =>
+              onSelectSortOrder: (_, _, _) async =>
                   fail('Filtered sort changed Home'),
             ),
           ),
@@ -70,8 +149,15 @@ void main() {
       Future<void> checkViewer(List<String> expected) async {
         await tap(find.byType(VideoGridTile).first);
         final viewer = find.byType(VideoFeedPage);
-        await tap(find.byTooltip('Sort: Date'));
-        for (final order in ['Name', 'Date', 'Size', 'Random']) {
+        await tap(find.byTooltip('More'));
+        await tap(find.text('Sort'));
+        for (final order in [
+          'Name',
+          'Newest to oldest',
+          'Oldest to newest',
+          'Size',
+          'Random',
+        ]) {
           expect(find.text(order), findsOneWidget);
         }
         expect(find.text('Watch order'), findsNothing);
@@ -80,16 +166,70 @@ void main() {
           tester.widget<VideoFeedPage>(viewer).videos.map((v) => v.id),
           expected,
         );
-        expect(find.byTooltip('Sort: Size'), findsOneWidget);
+        expect(
+          tester.widget<VideoFeedPage>(viewer).sortOrder,
+          VideoSortOrder.size,
+        );
+        for (final label in ['Random', 'Shuffle again']) {
+          final pages = tester
+              .widget<PageView>(find.byType(PageView))
+              .controller!;
+          if (expected.length > 2) {
+            pages.jumpToPage(1);
+            await tester.pumpAndSettle();
+          }
+          final before = tester
+              .widget<VideoFeedPage>(viewer)
+              .videos
+              .map((v) => v.id)
+              .toList();
+          final current = before[pages.page!.round()];
+          await tap(find.byTooltip('More'));
+          await tap(find.text('Sort'));
+          await tap(find.text(label));
+          final after = tester
+              .widget<VideoFeedPage>(viewer)
+              .videos
+              .map((v) => v.id);
+          expect(pages.page, 0);
+          expect(after.first, isNot(current));
+          expect(after, unorderedEquals(expected));
+          if (before.length > 2 || current == before.first) {
+            expect(after, isNot(orderedEquals(before)));
+          }
+        }
+        final controller = tester
+            .widget<PageView>(find.byType(PageView))
+            .controller!;
+        for (final label in [
+          'Oldest to newest',
+          'Newest to oldest',
+          'Name',
+          'Size',
+        ]) {
+          controller.jumpToPage(1);
+          await tester.pumpAndSettle();
+          await tap(find.byTooltip('More'));
+          await tap(find.text('Sort'));
+          await tap(find.text(label));
+          expect(controller.page, 0, reason: label);
+        }
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
-        expect(find.text('Date'), findsOneWidget);
+        expect(
+          tester.widget<HomePage>(find.byType(HomePage)).sortOrder,
+          VideoSortOrder.date,
+        );
       }
 
+      await tester.tap(find.byTooltip('Search'));
+      await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'TRIP');
+
       await tester.pump(const Duration(milliseconds: 250));
       await checkViewer(['3', '2', '0']);
-      await tap(find.byTooltip('Filter by date'));
+      await tap(find.byTooltip('Filter & Sort'));
+      await tap(find.text('Filter by date'));
       await tap(find.text('Today'));
       await checkViewer(['2', '0']);
       await tap(find.byIcon(Icons.clear_rounded));
@@ -115,8 +255,7 @@ void main() {
         MaterialApp(
           home: AlbumVideosPage(
             title: 'Watch history',
-            isHistory: true,
-            isLikedAlbum: false,
+            kind: AlbumKind.history,
             allVideos: videos,
             playback: store,
             likesStore: LikesStore(),
@@ -141,10 +280,12 @@ void main() {
           .widget<VideoFeedPage>(find.byType(VideoFeedPage))
           .videos
           .map((v) => v.id);
-      await tap(find.byTooltip('Sort: Watch order'));
+      await tap(find.byTooltip('More'));
+      await tap(find.text('Sort'));
       await tap(find.text('Name'));
       expect(ids(), ['1', '3']);
-      await tap(find.byTooltip('Sort: Name'));
+      await tap(find.byTooltip('More'));
+      await tap(find.text('Sort'));
       await tap(find.text('Watch order'));
       expect(ids(), ['3', '1']);
       await tester.binding.handlePopRoute();
@@ -177,7 +318,7 @@ void main() {
                   videos: videos,
                   likesStore: LikesStore(),
                   sortOrder: VideoSortOrder.date,
-                  onSelectSortOrder: (_) async {},
+                  onSelectSortOrder: (_, _, _) async {},
                   onRenameVideo: (video, name) async {
                     update(
                       () => videos[0] = _FakeVideoAsset(
@@ -221,7 +362,10 @@ void main() {
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(find.byTooltip('Close selection'), findsNothing);
+      await tester.tap(find.byTooltip('Search'));
+      await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'trip');
+
       await tester.pump(const Duration(milliseconds: 250));
       await select();
       await tap(find.byTooltip('Info'));
@@ -348,7 +492,7 @@ void main() {
             home: AlbumVideosPage(
               key: ValueKey(name),
               title: name,
-              isLikedAlbum: false,
+              kind: AlbumKind.collection,
               allVideos: videos,
               likesStore: likes,
               collectionsStore: collections,
@@ -364,7 +508,9 @@ void main() {
       expect(firstId(), '2');
       await tester.tap(tiles.first);
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Sort: Date'));
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sort'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Name'));
       await tester.pumpAndSettle();
@@ -409,6 +555,8 @@ void main() {
       final byDate = await service.sortVideos(videos, VideoSortOrder.date);
       expect(byDate.map((v) => v.id).toList(), ['2', '3', '1']);
 
+      final oldest = await service.sortVideos(videos, VideoSortOrder.oldest);
+      expect(oldest.map((v) => v.id), ['1', '3', '2']);
       final byName = await service.sortVideos(videos, VideoSortOrder.name);
       expect(byName.map((v) => v.id).toList(), ['2', '3', '1']);
 
@@ -447,7 +595,7 @@ void main() {
             ],
             likesStore: likesStore,
             sortOrder: VideoSortOrder.date,
-            onSelectSortOrder: (order) async {
+            onSelectSortOrder: (order, _) async {
               selectedOrder = order;
             },
           ),
@@ -455,12 +603,14 @@ void main() {
       ),
     );
 
-    await tester.tap(find.byIcon(Icons.sort_rounded));
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sort'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('Sort Feed By'), findsOneWidget);
-    expect(find.text('Date'), findsOneWidget);
+    expect(find.text('Filter & Sort'), findsOneWidget);
+    expect(find.text('Newest to oldest'), findsOneWidget);
     expect(find.text('Name'), findsOneWidget);
     expect(find.text('Size'), findsOneWidget);
     expect(find.text('Random'), findsOneWidget);
@@ -506,13 +656,15 @@ void main() {
 
     expect(find.text('my_clip.mp4'), findsOneWidget);
     expect(find.text('DCIM/Camera'), findsNothing);
-    expect(find.text('Share'), findsOneWidget);
-    expect(find.text('Info'), findsOneWidget);
+    expect(find.byTooltip('Share'), findsOneWidget);
+    expect(find.byTooltip('More'), findsOneWidget);
 
-    await tester.tap(find.text('Share'));
+    await tester.tap(find.byTooltip('Share'));
     await tester.pump();
     expect(shared, isTrue);
 
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Info'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
@@ -583,7 +735,7 @@ void main() {
             ],
             likesStore: likesStore,
             sortOrder: VideoSortOrder.date,
-            onSelectSortOrder: (_) async {},
+            onSelectSortOrder: (_, _, _) async {},
             onShareVideo: (_) async => true,
             onDeleteVideo: (_) async => true,
           ),
@@ -710,17 +862,14 @@ void main() {
       expect(soundPos.dy, lessThan(100));
 
       // Save icon opens collection picker excluding "Liked"
-      await tester.tap(find.text('Save'));
+      await tester.tap(find.byTooltip('Save'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
       expect(find.text('Save to Collection'), findsOneWidget);
       expect(find.text('New Collection'), findsOneWidget);
       expect(find.text('Favorites'), findsOneWidget);
-      expect(
-        find.text('Liked'),
-        findsOneWidget,
-      ); // Only the feed's Like button, not in collection list
+      expect(find.text('Liked'), findsNothing);
       await tester.tap(find.text('Favorites'));
       await tester.pump();
       expect(collectionsStore.isVideoInCollection('Favorites', '1'), isTrue);
@@ -745,16 +894,15 @@ void main() {
       );
 
       expect(find.text('Saved'), findsOneWidget);
-      expect(find.text('1 collection'), findsOneWidget);
       expect(find.text('100% Offline • Albums & Collections'), findsNothing);
-      expect(find.text('Liked'), findsAtLeastNWidgets(1));
+      expect(find.text('Liked Videos'), findsAtLeastNWidgets(1));
       expect(find.text('Favorites'), findsOneWidget);
 
-      await tester.tap(find.text('Liked').last);
+      await tester.tap(find.text('Liked Videos').last);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      expect(find.byType(ActionChip), findsOneWidget);
+      expect(find.byTooltip('Filter & Sort'), findsOneWidget);
     },
   );
 
@@ -787,7 +935,7 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Save'));
+      await tester.tap(find.byTooltip('Save'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
@@ -818,7 +966,7 @@ void main() {
         MaterialApp(
           home: AlbumVideosPage(
             title: 'Liked',
-            isLikedAlbum: true,
+            kind: AlbumKind.likedVideos,
             allVideos: [
               _FakeVideoAsset(
                 id: 'clip',
@@ -882,6 +1030,8 @@ void main() {
         ),
       );
 
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Info'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -937,7 +1087,7 @@ void main() {
             ],
             likesStore: likesStore,
             sortOrder: VideoSortOrder.date,
-            onSelectSortOrder: (_) async {},
+            onSelectSortOrder: (_, _, _) async {},
           ),
         ),
       ),
@@ -945,7 +1095,10 @@ void main() {
 
     expect(find.text('2 videos on device'), findsOneWidget);
 
+    await tester.tap(find.byTooltip('Search'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'party');
+
     await tester.pump(const Duration(milliseconds: 120));
     await tester.enterText(find.byType(TextField), 'beach');
     await tester.pump(const Duration(milliseconds: 120));
@@ -961,7 +1114,9 @@ void main() {
     await tester.pump();
     expect(find.text('2 videos on device'), findsOneWidget);
 
-    await tester.tap(find.byIcon(Icons.date_range_rounded));
+    await tester.tap(find.byTooltip('Filter & Sort'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Filter by date'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.text('Today'));
@@ -1059,7 +1214,7 @@ void main() {
                   likesStore: likes,
                   collectionsStore: collections,
                   sortOrder: VideoSortOrder.date,
-                  onSelectSortOrder: (_) async {},
+                  onSelectSortOrder: (_, _, _) async {},
                   batch: batch,
                 );
               },
@@ -1102,7 +1257,7 @@ void main() {
     },
   );
 
-  testWidgets('pin button moves a collection under Liked and unpins it', (
+  testWidgets('collection menu supports pin, unpin and cancelling deletion', (
     tester,
   ) async {
     SharedPreferences.setMockInitialValues({});
@@ -1123,18 +1278,26 @@ void main() {
       ),
     );
     final target = find.byKey(const ValueKey('Second'));
-    final pin = find.descendant(
-      of: target,
-      matching: find.byTooltip('Pin collection'),
-    );
-    await tester.ensureVisible(pin);
+    for (final label in ['Pin collection', 'Unpin collection']) {
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.longPress(target);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+      if (label == 'Pin collection') {
+        expect(store.collectionNames, ['Second', 'First']);
+      }
+    }
+    expect(store.collectionNames, ['First', 'Second']);
+    await tester.ensureVisible(target);
     await tester.pumpAndSettle();
-    await tester.tap(pin);
+    await tester.longPress(target);
     await tester.pumpAndSettle();
-    expect(store.collectionNames, ['Second', 'First']);
-    await tester.ensureVisible(find.byTooltip('Unpin collection'));
+    await tester.tap(find.text('Delete collection'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Unpin collection'));
+    expect(find.text('Delete Collection?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(store.collectionNames, ['First', 'Second']);
   });
@@ -1166,11 +1329,15 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    await tap('Playback');
     await tap('Playback speed');
     for (final label in ['0.5×', '1×', '1.5×', '2×', '3×']) {
       expect(find.text(label), findsWidgets);
     }
     await tap('3×');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap('Gestures');
     for (final seconds in [5, 10]) {
       await tap('Seek duration');
       await tap('$seconds seconds');
@@ -1188,7 +1355,15 @@ void main() {
     await tap('Save');
     expect(store.seekSeconds, 17);
     expect(find.text('17 sec'), findsOneWidget);
+    expect(find.textContaining('left edge to rewind'), findsOneWidget);
     await tap('Double-tap seeking');
+    expect(
+      find.text('Double-tap anywhere on a video to like it.'),
+      findsOneWidget,
+    );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap('Library & Privacy');
     await tap('Hidden folders');
     await tap('DCIM/Camera');
     await tap('Apply');
@@ -1227,13 +1402,12 @@ void main() {
               batch: batch,
               collectionsStore: collections,
               sortOrder: VideoSortOrder.date,
-              onSelectSortOrder: (_) async {},
+              onSelectSortOrder: (_, _, _) async {},
             ),
           ),
         ),
       );
-      expect(find.text('clip3.mp4'), findsOneWidget);
-      expect(find.text('1:35'), findsOneWidget);
+      expect(find.text('clip3.mp4 · 1:35'), findsOneWidget);
       await tester.tap(find.text('Continue watching'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
@@ -1241,13 +1415,17 @@ void main() {
         tester.widget<VideoFeedPage>(find.byType(VideoFeedPage)).initialIndex,
         2,
       );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.pump();
+      expect(find.text('Continue watching'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(
         MaterialApp(
           home: AlbumVideosPage(
             title: 'Watch history',
-            isHistory: true,
-            isLikedAlbum: false,
+            kind: AlbumKind.history,
             allVideos: videos,
             playback: store,
             batch: batch,
@@ -1311,7 +1489,7 @@ void main() {
             home: AlbumVideosPage(
               key: ValueKey(liked),
               title: liked ? 'Liked' : 'Trips',
-              isLikedAlbum: liked,
+              kind: liked ? AlbumKind.likedVideos : AlbumKind.collection,
               allVideos: videos,
               likesStore: likes,
               collectionsStore: collections,

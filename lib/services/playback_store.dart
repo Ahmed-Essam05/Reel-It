@@ -3,6 +3,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
+import 'media.dart';
+
 String folderOf(AssetEntity asset) {
   final path = asset.relativePath?.replaceAll('\\', '/').trim() ?? '';
   return path.replaceFirst(RegExp(r'/+$'), '');
@@ -159,7 +161,11 @@ class PlaybackStore extends ChangeNotifier {
     final batch = _db.batch();
     for (final id in ids) {
       batch.delete('history', where: 'id = ?', whereArgs: [id]);
-      batch.delete('videos', where: 'id = ?', whereArgs: [id]);
+      batch.delete(
+        photoKey(id) ? 'photos' : 'videos',
+        where: 'id = ?',
+        whereArgs: [rawId(id)],
+      );
     }
     await batch.commit(noResult: true);
     if (!_disposed) history.value++;

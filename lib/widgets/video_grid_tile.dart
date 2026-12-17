@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import '../services/media.dart';
 import '../services/thumbnail_cache.dart';
 
 /// 3-column grid thumbnail tile for a local video.
@@ -38,7 +39,7 @@ class _VideoGridTileState extends State<VideoGridTile> {
   @override
   void didUpdateWidget(covariant VideoGridTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.asset.id != widget.asset.id ||
+    if (oldWidget.asset.mediaKey != widget.asset.mediaKey ||
         oldWidget.asset.modifiedDateSecond != widget.asset.modifiedDateSecond) {
       _thumbFuture = ThumbnailCache.shared.load(widget.asset, 320);
     }
@@ -63,13 +64,13 @@ class _VideoGridTileState extends State<VideoGridTile> {
         children: [
           Container(color: Colors.grey.shade900),
           FutureBuilder<Uint8List?>(
-            key: ValueKey(widget.asset.id),
+            key: ValueKey(widget.asset.mediaKey),
             future: _thumbFuture,
             builder: (context, snapshot) {
               final bytes = snapshot.data;
               if (bytes == null) {
                 return const Center(
-                  child: Icon(Icons.videocam_outlined, color: Colors.white24),
+                  child: Icon(Icons.perm_media_outlined, color: Colors.white24),
                 );
               }
               return Image.memory(bytes, fit: BoxFit.cover);
@@ -108,25 +109,26 @@ class _VideoGridTileState extends State<VideoGridTile> {
                 shadows: [Shadow(color: Colors.black54, blurRadius: 4)],
               ),
             ),
-          Positioned(
-            left: 6,
-            bottom: 6,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-              decoration: BoxDecoration(
-                color: Colors.black54,
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                _formatDuration(widget.asset.videoDuration),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
+          if (!widget.asset.isPhoto)
+            Positioned(
+              left: 6,
+              bottom: 6,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  _formatDuration(widget.asset.videoDuration),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -16,8 +17,10 @@ import 'services/catalog_source.dart';
 import 'services/collections_store.dart';
 import 'services/library_database.dart';
 import 'services/likes_store.dart';
+import 'services/media.dart';
 import 'services/playback_store.dart';
 import 'services/sort_store.dart';
+import 'services/thumbnail_cache.dart';
 import 'services/video_index.dart';
 import 'services/video_library_service.dart';
 import 'widgets/video_selection.dart';
@@ -36,6 +39,27 @@ class OfflineVideoApp extends StatelessWidget {
       title: 'Reel gallery',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
+        bottomSheetTheme: const BottomSheetThemeData(
+          backgroundColor: Color(0xff1c1c20),
+          showDragHandle: true,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          ),
+        ),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
+          centerTitle: false,
+          scrolledUnderElevation: 0,
+          titleTextStyle: TextStyle(
+            fontWeight: FontWeight.w700,
+            fontSize: 21,
+            color: Colors.white,
+          ),
+        ),
+        iconButtonTheme: IconButtonThemeData(
+          style: IconButton.styleFrom(minimumSize: const Size.square(48)),
+        ),
         scaffoldBackgroundColor: Colors.black,
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFFFF2C55),
@@ -67,10 +91,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   );
   final SortStore _sortStore = SortStore();
   final _feedSort = SortStore(storageKey: 'feed_sort_order');
+  final _photos = PhotoSettings();
+  final _home = ValueNotifier<List<AssetEntity>>(const []);
+  int _photoEpoch = 0;
+  Future<void> _photoQueue = Future.value();
+  bool _videoAccess = false;
+  bool get _checking => _photos.checking;
   final _visible = ValueNotifier<List<AssetEntity>>(const []);
   final _saved = ValueNotifier<List<AssetEntity>>(const []);
   final _feed = ValueNotifier<List<AssetEntity>>(const []);
   int _feedRequest = 0;
+  List<AssetEntity> _shuffle = const [];
   final GlobalKey<NavigatorState> _homeNavKey = GlobalKey<NavigatorState>();
   final GlobalKey<NavigatorState> _savedNavKey = GlobalKey<NavigatorState>();
   final ValueNotifier<int> _tabIndexNotifier = ValueNotifier<int>(0);
@@ -93,8 +124,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _photos.home.addListener(_syncHome);
+    _photos.feed.addListener(_syncFeedMode);
+    _photos.addListener(_syncVisibility);
     _catalog.addListener(_syncVisibility);
-    _playback.addListener(_syncVisibility);
+    _playback.addListener(_onPlaybackSettings);
     _collectionsStore.visibleInSaved = (id) =>
         VideoIndex(_saved.value)[id] != null;
     _initApp();
@@ -103,6 +137,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _photoEpoch++;
+    _photos.dispose();
+    _home.dispose();
     _database?.close();
     _playback.dispose();
     _likesStore.dispose();
@@ -131,6 +168,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _sortStore.load(),
         _feedSort.load(),
         _playback.load(db),
+        _photos.load(),
       ]);
     } catch (error) {
       debugPrint('Could not open the library: $error');
@@ -152,12 +190,27 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _catalogComplete = false;
     });
 
-    final permission = await _libraryService.requestVideoPermission();
+    final permission = _photos.enabled
+        ? await _libraryService.currentPermission()
+        : await _libraryService.requestVideoPermission();
     if (!mounted) return;
     await _loadWithPermission(permission);
   }
 
   Future<void> _loadWithPermission(PermissionState permission) async {
+    _videoAccess = permission.hasAccess;
+    if (!permission.hasAccess && _photos.enabled) {
+      _catalogComplete = true;
+      _publishCatalog([]);
+      await _checkPhotos();
+      if (mounted && !_photos.enabled) {
+        setState(() {
+          _hasPermission = false;
+          _catalogComplete = false;
+        });
+      }
+      return;
+    }
     if (!permission.hasAccess) {
       setState(() {
         _hasPermission = false;
@@ -179,44 +232,78 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
       return;
     }
+    if (mounted && _photos.enabled && !_photos.loading) {
+      unawaited(_checkPhotos());
+    }
     if (mounted) await _maybePromptManageMedia();
   }
 
-  void _syncVisibility() {
-    _saved.value = _playback.visibleVideos(_videos, saved: true);
-    final visible = _playback.visibleVideos(_videos);
-    if (visible == _visible.value) return;
-    _visible.value = visible;
-    unawaited(_refreshFeed());
+  Set<String> _hidden = {};
+  bool _filterSaved = true;
+  void _onPlaybackSettings() {
+    if (_filterSaved == _playback.filterSaved &&
+        setEquals(_hidden, _playback.hidden)) {
+      return;
+    }
+    _syncVisibility();
   }
 
-  Future<void> _refreshFeed({bool changedOrder = false}) async {
+  void _syncVisibility() {
+    _hidden = _playback.hidden;
+    _filterSaved = _playback.filterSaved;
+    final folders = _photos.folders;
+    final all = _photos.enabled && folders != null
+        ? _videos
+              .where((a) => !a.isPhoto || folders.contains(folderOf(a)))
+              .toList()
+        : _videos;
+    _saved.value = _playback.visibleVideos(all, saved: true);
+    _visible.value = _playback.visibleVideos(all);
+    _syncHome();
+    _syncFeedMode();
+  }
+
+  void _syncHome() {
+    _home.value = _photos.enabled
+        ? _photos.home.apply(_visible.value)
+        : _visible.value;
+  }
+
+  void _syncFeedMode() => unawaited(_refreshFeed());
+
+  Future<void> _refreshFeed({
+    bool changedOrder = false,
+    String? currentId,
+  }) async {
     final request = ++_feedRequest;
-    final videos = _visible.value;
     final order = _feedSort.sortOrder;
-    if (order == _sortStore.sortOrder && order != VideoSortOrder.random) {
+    if (order == VideoSortOrder.random) {
+      _shuffle = changedOrder
+          ? freshShuffle(_visible.value, _feed.value, currentId: currentId)
+          : keepShuffle(_shuffle, _visible.value);
+      _feed.value = _photos.enabled ? _photos.feed.apply(_shuffle) : _shuffle;
+      return;
+    }
+    _shuffle = const [];
+    final videos = _photos.enabled
+        ? _photos.feed.apply(_visible.value)
+        : _visible.value;
+    if (order == _sortStore.sortOrder) {
       _feed.value = videos;
       return;
     }
-    // Reconcile first so a hidden or deleted item cannot stay on screen
-    // while a size query runs. Preserve shuffle order on catalog changes.
-    final byId = {for (final asset in videos) asset.id: asset};
-    final kept = [
-      for (final asset in _feed.value)
-        if (byId.remove(asset.id) case final AssetEntity updated) updated,
-    ];
-    if (order == VideoSortOrder.random && !changedOrder) {
-      _feed.value = [...kept, ...(byId.values.toList()..shuffle())];
+    // Keep the current page by identity until the new order is ready.
+    if (videos.isEmpty) {
+      _feed.value = videos;
       return;
     }
-    if (!changedOrder && kept.length != _feed.value.length) _feed.value = kept;
     final sorted = await _libraryService.sortVideos(videos, order);
     if (mounted && request == _feedRequest) _feed.value = sorted;
   }
 
-  Future<void> _selectFeedSort(VideoSortOrder order) async {
+  Future<void> _selectFeedSort(VideoSortOrder order, String? currentId) async {
     await _feedSort.setSortOrder(order);
-    if (mounted) await _refreshFeed(changedOrder: true);
+    if (mounted) await _refreshFeed(changedOrder: true, currentId: currentId);
   }
 
   void _publishCatalog(List<AssetEntity> videos) {
@@ -240,69 +327,230 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   bool _refreshing = false;
+  int _edits = 0;
+
+  Future<void> _dropPhotos({String? reason}) async {
+    _photoEpoch++;
+    _photos.error = reason;
+    _photos.busy = false;
+    _libraryService.clearPhotos();
+    ThumbnailCache.shared.evict(photoKey);
+    if (_photos.enabled && reason != null) {
+      // Dismiss any photo actions still covering a viewer after permission loss.
+      for (final key in [_homeNavKey, _savedNavKey]) {
+        key.currentState?.popUntil((route) => route is! PopupRoute);
+      }
+      Navigator.of(context).popUntil((route) => route is! PopupRoute);
+    }
+    unawaited(_cancelPhotoWork());
+    _catalog.value = _videos.where((v) => !v.isPhoto).toList();
+    await Future.wait([_photos.enable(false), _clearPhotoTables()]);
+    if (mounted && !_videoAccess && !_photos.enabled) {
+      setState(() {
+        _hasPermission = false;
+        _catalogComplete = false;
+      });
+    }
+  }
+
+  Future<void> _cancelPhotoWork() async {
+    try {
+      await CatalogSource.channel.invokeMethod<void>('cancelPhotos');
+    } on MissingPluginException {
+      return;
+    } on PlatformException catch (e) {
+      debugPrint('Photo cleanup: $e');
+    }
+  }
+
+  Future<void> _clearPhotoTables() async {
+    final batch = _database!.batch();
+    batch.delete('photo_snapshot');
+    batch.delete('photos');
+    await batch.commit(noResult: true);
+  }
+
+  Future<void> _mergePhotos(List<AssetEntity> images, int epoch) async {
+    final order = _sortStore.sortOrder;
+    final base = _videos;
+    final combined = [...base.where((a) => !a.isPhoto), ...images];
+    final result = order == VideoSortOrder.random
+        ? keepShuffle(base, combined)
+        : await _libraryService.sortVideos(combined, order);
+    if (!mounted || epoch != _photoEpoch || !_photos.enabled) return;
+    if (base != _videos || order != _sortStore.sortOrder) {
+      return _mergePhotos(images, epoch);
+    }
+    _publishCatalog(result);
+  }
+
+  Future<void> _checkPhotos({
+    bool request = false,
+    bool reselect = false,
+    bool refresh = false,
+  }) async {
+    if (_photos.busy) return;
+    final previousError = _photos.error;
+    if (!_catalogComplete && _hasPermission) await _initialLibraryLoad;
+    if (!mounted) return;
+    final epoch = ++_photoEpoch;
+    bool valid() => mounted && epoch == _photoEpoch;
+    _photos.busy = true;
+    _photos.error = null;
+    _photos.changed();
+    try {
+      final access = await _libraryService.photoPermission(
+        request: request,
+        reselect: reselect,
+      );
+      if (!valid()) return;
+      if (!access.hasAccess) {
+        await _dropPhotos(
+          reason: 'Photo access unavailable. Retry or open App Settings.',
+        );
+        return;
+      }
+      final wasLimited = _photos.limited;
+      _photos.limited = !access.isAuth;
+      if (!_photos.enabled) await _photos.enable(true);
+      if (!valid()) return;
+      if (refresh &&
+          previousError == null &&
+          !wasLimited &&
+          access.isAuth &&
+          !_photos.loading &&
+          !await CatalogSource.hasChanges(_database!, photo: true)) {
+        return;
+      }
+      if (!valid()) return;
+      if (!access.isAuth || wasLimited) {
+        ThumbnailCache.shared.evict(photoKey);
+        _libraryService.clearPhotos();
+        await _cancelPhotoWork();
+        await _clearPhotoTables();
+      }
+      if (!valid()) return;
+      _photos.busy = false;
+      _photos.loading = true;
+      _photos.changed();
+      _photoQueue = _photoQueue.then((_) async {
+        if (!valid()) return;
+        try {
+          final progressive = !_videos.any((v) => v.isPhoto);
+          var published = Future<void>.value();
+          final images = await _libraryService.loadCatalog(
+            _sortStore.sortOrder,
+            (page) {
+              if (valid() && progressive) {
+                published = published.then((_) async {
+                  if (valid()) await _mergePhotos(page, epoch);
+                });
+              }
+            },
+            database: access.isAuth ? _database : null,
+            photo: true,
+            valid: valid,
+          );
+          await published;
+          if (valid()) await _mergePhotos(images, epoch);
+        } catch (e) {
+          if (!valid()) return;
+          debugPrint('Photo scan: $e');
+          await _mergePhotos([], epoch);
+          _photos.error = 'Could not load photos. Tap Retry.';
+        } finally {
+          if (valid()) {
+            _photos.loading = false;
+            _photos.changed();
+          }
+        }
+      });
+      if (refresh || reselect) await _photoQueue;
+    } catch (e) {
+      if (valid()) {
+        await _dropPhotos(
+          reason: 'Could not check photos. Retry or open App Settings.',
+        );
+      }
+    } finally {
+      if (valid()) {
+        _photos.busy = false;
+        _photos.changed();
+      }
+    }
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final atPermissionGate = !_loading && !_catalogFailed && !_hasPermission;
-    if (state == AppLifecycleState.resumed &&
-        (_catalogComplete || atPermissionGate) &&
-        !_refreshing) {
-      _refreshOnResume();
+    if (state != AppLifecycleState.resumed) {
+      if (_catalogComplete && !_photos.busy && !_checking) {
+        setState(() => _photos.checking = true);
+      }
+      return;
+    }
+    final atGate = !_loading && !_catalogFailed && !_hasPermission;
+    if ((_catalogComplete || atGate) && !_refreshing) {
+      unawaited(_refreshOnResume());
     }
   }
 
   Future<void> _refreshOnResume() async {
     _refreshing = true;
-    final version = _catalog.value;
-    final order = _sortStore.sortOrder;
+    final edits = _edits;
     try {
       final permission = await _libraryService.currentPermission();
       if (!mounted) return;
       if (!_catalogComplete) {
-        // Returning from Settings must not trigger another permission prompt.
         if (!_loading && !_hasPermission && permission.hasAccess) {
           setState(() => _loading = true);
           await _loadWithPermission(permission);
         }
         return;
       }
-      if (!permission.hasAccess) {
-        _catalogComplete = false;
-        _catalog.value = const [];
-        setState(() => _hasPermission = false);
-        return;
+      final previous = _videoAccess;
+      _videoAccess = permission.hasAccess;
+      if (!_videoAccess) {
+        _catalog.value = _videos.where((a) => a.isPhoto).toList();
+        if (!_photos.enabled) {
+          _catalogComplete = false;
+          setState(() => _hasPermission = false);
+          return;
+        }
       }
-      if (_fullAccess &&
+      if (_photos.enabled && !_photos.busy) await _checkPhotos(refresh: true);
+      if (!mounted || !_videoAccess) return;
+      if (previous &&
+          _fullAccess &&
           permission.isAuth &&
           !await CatalogSource.hasChanges(_database!)) {
         return;
       }
       _fullAccess = permission.isAuth;
+      final order = _sortStore.sortOrder;
       final updated = await _libraryService.loadCatalog(
         order,
         (_) {},
         database: _fullAccess ? _database : null,
       );
-      // A local rename, delete or sort may have completed during the scan.
-      if (!mounted ||
-          version != _catalog.value ||
-          order != _sortStore.sortOrder) {
-        return;
-      }
-      if (order == VideoSortOrder.random) {
-        final byId = {for (final asset in updated) asset.id: asset};
-        final retained = [
-          for (final asset in _videos)
-            if (byId.remove(asset.id) case final AssetEntity video) video,
-        ];
-        _publishCatalog([...retained, ...byId.values]);
-      } else {
-        _publishCatalog(updated);
+      if (!mounted || edits != _edits) return;
+      final combined = [...updated, ..._videos.where((a) => a.isPhoto)];
+      final sorted = order == VideoSortOrder.random
+          ? keepShuffle(_videos, combined)
+          : await _libraryService.sortVideos(combined, order);
+      if (mounted && edits == _edits && order == _sortStore.sortOrder) {
+        _publishCatalog(sorted);
       }
     } catch (error) {
       debugPrint('Could not refresh the library: $error');
+      if (mounted && _photos.enabled && _photos.limited) {
+        _catalog.value = _videos.where((a) => !a.isPhoto).toList();
+      }
     } finally {
       _refreshing = false;
+      if (mounted) {
+        setState(() => _photos.checking = false);
+        _photos.changed();
+      }
     }
   }
 
@@ -347,12 +595,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _selectSortOrder(VideoSortOrder order) async {
+  Future<void> _selectSortOrder(
+    VideoSortOrder order,
+    List<AssetEntity> visible,
+    String? currentId,
+  ) async {
     final request = ++_sortRequest;
     await _initialLibraryLoad;
     if (!mounted || request != _sortRequest) return;
     await _sortStore.setSortOrder(order);
-    final sortedVideos = await _libraryService.sortVideos(_videos, order);
+    final base = _videos;
+    final sortedVideos = order == VideoSortOrder.random
+        ? freshShuffle(base, visible, currentId: currentId)
+        : await _libraryService.sortVideos(base, order);
+    if (mounted && request == _sortRequest && base != _videos) {
+      return _selectSortOrder(order, visible, currentId);
+    }
     if (!mounted || request != _sortRequest) return;
 
     setState(() {
@@ -362,46 +620,60 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Future<bool> _renameVideo(AssetEntity asset, String newName) async {
     await _initialLibraryLoad;
+    await _photoQueue;
+    if (!mounted || VideoIndex(_videos)[asset.mediaKey] == null) return false;
     final renamed = await _libraryService.renameVideo(asset, newName);
     if (!renamed || !mounted) return false;
 
-    final updated = await _libraryService.refreshAsset(asset.id);
+    _edits++;
+    final refreshed = await _libraryService.refreshAsset(asset.mediaKey);
+    final updated =
+        refreshed ??
+        asset.copyWith(
+          title: VideoLibraryService.fileName(asset, newName),
+          modifiedDateSecond: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        );
     if (!mounted) return true;
-
-    if (updated != null) {
-      // The plugin can omit the path on older Android versions after a rename.
-      final renamedAsset = updated.copyWith(relativePath: asset.relativePath);
-      final replaced = _videos
-          .map((v) => v.id == asset.id ? renamedAsset : v)
-          .toList(growable: false);
-      final sorted = _sortStore.sortOrder == VideoSortOrder.name
-          ? await _libraryService.sortVideos(replaced, VideoSortOrder.name)
-          : replaced;
-      if (!mounted) return true;
-      setState(() => _catalog.value = sorted);
-    }
+    final renamedAsset = updated.relativePath != null
+        ? updated
+        : updated.copyWith(relativePath: asset.relativePath);
+    final base = _videos;
+    final replaced = _videos
+        .map((v) => v.mediaKey == asset.mediaKey ? renamedAsset : v)
+        .toList(growable: false);
+    final sorted = _sortStore.sortOrder == VideoSortOrder.random
+        ? replaced
+        : await _libraryService.sortVideos(replaced, _sortStore.sortOrder);
+    if (!mounted) return true;
+    if (base == _videos) _publishCatalog(sorted);
     return true;
   }
 
   Future<bool> _deleteVideo(AssetEntity asset) async {
     await _initialLibraryLoad;
-    final deleted = await _libraryService.deleteVideo(asset.id);
+    await _photoQueue;
+    if (!mounted || VideoIndex(_videos)[asset.mediaKey] == null) return false;
+    final deleted = await _libraryService.deleteVideo(asset.mediaKey);
     if (!deleted || !mounted) return false;
 
-    await _removeDeleted({asset.id});
+    await _removeDeleted({asset.mediaKey});
     return true;
   }
 
   Future<Set<String>> _deleteSelected(Set<String> ids) async {
     await _initialLibraryLoad;
     if (!mounted) return {};
-    final present = ids.intersection(_videos.map((v) => v.id).toSet());
+    await _photoQueue;
+    if (!mounted) return {};
+    final present = ids.intersection(_videos.map((v) => v.mediaKey).toSet());
     final removed = await _libraryService.deleteVideos(present);
     if (mounted && removed.isNotEmpty) await _removeDeleted(removed);
     return removed;
   }
 
   Future<void> _removeDeleted(Set<String> ids) async {
+    _edits++;
+    ThumbnailCache.shared.evict(ids.contains);
     await Future.wait([
       _likesStore.removeMany(ids),
       _collectionsStore.removeVideosEverywhere(ids),
@@ -409,20 +681,19 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     ]);
     if (mounted) {
       _publishCatalog(
-        _videos.where((v) => !ids.contains(v.id)).toList(growable: false),
+        _videos.where((v) => !ids.contains(v.mediaKey)).toList(growable: false),
       );
     }
   }
 
   void _openHistory() {
-    _homeNavKey.currentState!.push(
+    _savedNavKey.currentState!.push(
       MaterialPageRoute<void>(
         builder: (_) => ValueListenableBuilder(
           valueListenable: _visible,
           builder: (_, videos, _) => AlbumVideosPage(
             title: 'Watch history',
-            isHistory: true,
-            isLikedAlbum: false,
+            kind: AlbumKind.history,
             allVideos: videos,
             playback: _playback,
             batch: _batch,
@@ -430,7 +701,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             collectionsStore: _collectionsStore,
             sortVideos: _libraryService.sortVideos,
             activeTabListenable: _tabIndexNotifier,
-            tabIndex: 0,
+            tabIndex: 2,
             onOverlaysVisibilityChanged: _handleOverlaysVisibilityChanged,
             onShareVideo: _libraryService.shareVideo,
             onRenameVideo: _renameVideo,
@@ -520,36 +791,72 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: _handlePopInvoked,
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        extendBody: true,
-        body: IndexedStack(
-          index: _tabIndex,
-          children: [
-            Navigator(
-              key: _homeNavKey,
-              onGenerateRoute: (_) => MaterialPageRoute<void>(
-                builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
-                  valueListenable: _visible,
-                  builder: (_, videos, _) => HomePage(
-                    sortVideos: _libraryService.sortVideos,
-                    playback: _playback,
-                    batch: _batch,
-                    onHistory: _openHistory,
-                    onSettings: () => _homeNavKey.currentState!.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) =>
-                            SettingsPage(store: _playback, catalog: _catalog),
+      child: Offstage(
+        offstage: _checking,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          extendBody: true,
+          body: IndexedStack(
+            index: _tabIndex,
+            children: [
+              Navigator(
+                key: _homeNavKey,
+                onGenerateRoute: (_) => MaterialPageRoute<void>(
+                  builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
+                    valueListenable: _home,
+                    builder: (_, videos, _) => HomePage(
+                      photos: _photos,
+                      mode: _photos.home.mode,
+                      retryPhotos: () => _checkPhotos(request: true),
+                      sortVideos: _libraryService.sortVideos,
+                      playback: _playback,
+                      batch: _batch,
+
+                      onSettings: () => _homeNavKey.currentState!.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => SettingsPage(
+                            store: _playback,
+                            catalog: _catalog,
+                            photos: _photos,
+                            togglePhotos: (value) => value
+                                ? _checkPhotos(request: true)
+                                : _dropPhotos(),
+                            reselect: () => _checkPhotos(reselect: true),
+                          ),
+                        ),
                       ),
+                      loadingMore: !_catalogComplete,
+                      videos: videos,
+                      likesStore: _likesStore,
+                      collectionsStore: _collectionsStore,
+                      sortOrder: _sortStore.sortOrder,
+                      onSelectSortOrder: _selectSortOrder,
+                      activeTabListenable: _tabIndexNotifier,
+                      tabIndex: 0,
+                      onOverlaysVisibilityChanged:
+                          _handleOverlaysVisibilityChanged,
+                      onShareVideo: _libraryService.shareVideo,
+                      onRenameVideo: _renameVideo,
+                      onDeleteVideo: _deleteVideo,
                     ),
-                    loadingMore: !_catalogComplete,
+                  ),
+                ),
+              ),
+              TickerMode(
+                enabled: _tabIndex == 1,
+                child: ValueListenableBuilder(
+                  valueListenable: _feed,
+                  builder: (_, videos, _) => VideoFeedPage(
+                    photos: _photos,
+                    mode: _photos.feed.mode,
+                    retryPhotos: () => _checkPhotos(request: true),
+                    playback: _playback,
                     videos: videos,
                     likesStore: _likesStore,
                     collectionsStore: _collectionsStore,
-                    sortOrder: _sortStore.sortOrder,
-                    onSelectSortOrder: _selectSortOrder,
-                    activeTabListenable: _tabIndexNotifier,
-                    tabIndex: 0,
+                    isActive: _tabIndex == 1,
+                    sortOrder: _feedSort.sortOrder,
+                    onSelectSortOrder: _selectFeedSort,
                     onOverlaysVisibilityChanged:
                         _handleOverlaysVisibilityChanged,
                     onShareVideo: _libraryService.shareVideo,
@@ -558,83 +865,66 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            ),
-            TickerMode(
-              enabled: _tabIndex == 1,
-              child: ValueListenableBuilder(
-                valueListenable: _feed,
-                builder: (_, videos, _) => VideoFeedPage(
-                  playback: _playback,
-                  videos: videos,
-                  likesStore: _likesStore,
-                  collectionsStore: _collectionsStore,
-                  isActive: _tabIndex == 1,
-                  sortOrder: _feedSort.sortOrder,
-                  onSelectSortOrder: _selectFeedSort,
-                  onOverlaysVisibilityChanged: _handleOverlaysVisibilityChanged,
-                  onShareVideo: _libraryService.shareVideo,
-                  onRenameVideo: _renameVideo,
-                  onDeleteVideo: _deleteVideo,
+              Navigator(
+                key: _savedNavKey,
+                onGenerateRoute: (_) => MaterialPageRoute<void>(
+                  builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
+                    valueListenable: _saved,
+                    builder: (_, videos, _) => !_catalogComplete
+                        ? const Center(child: CircularProgressIndicator())
+                        : SavedLibraryPage(
+                            onHistory: _openHistory,
+                            photos: _photos,
+                            allVideos: videos,
+                            playback: _playback,
+                            batch: _batch,
+                            catalog: _saved,
+                            likesStore: _likesStore,
+                            collectionsStore: _collectionsStore,
+                            sortVideos: _libraryService.sortVideos,
+                            activeTabListenable: _tabIndexNotifier,
+                            tabIndex: 2,
+                            onOverlaysVisibilityChanged:
+                                _handleOverlaysVisibilityChanged,
+                            onShareVideo: _libraryService.shareVideo,
+                            onRenameVideo: _renameVideo,
+                            onDeleteVideo: _deleteVideo,
+                          ),
+                  ),
                 ),
               ),
-            ),
-            Navigator(
-              key: _savedNavKey,
-              onGenerateRoute: (_) => MaterialPageRoute<void>(
-                builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
-                  valueListenable: _saved,
-                  builder: (_, videos, _) => !_catalogComplete
-                      ? const Center(child: CircularProgressIndicator())
-                      : SavedLibraryPage(
-                          allVideos: videos,
-                          playback: _playback,
-                          batch: _batch,
-                          catalog: _saved,
-                          likesStore: _likesStore,
-                          collectionsStore: _collectionsStore,
-                          sortVideos: _libraryService.sortVideos,
-                          activeTabListenable: _tabIndexNotifier,
-                          tabIndex: 2,
-                          onOverlaysVisibilityChanged:
-                              _handleOverlaysVisibilityChanged,
-                          onShareVideo: _libraryService.shareVideo,
-                          onRenameVideo: _renameVideo,
-                          onDeleteVideo: _deleteVideo,
-                        ),
-                ),
+            ],
+          ),
+          bottomNavigationBar: IgnorePointer(
+            ignoring: _hideBottomBar,
+            child: AnimatedOpacity(
+              opacity: _hideBottomBar ? 0.0 : 1.0,
+              duration: const Duration(milliseconds: 250),
+              child: BottomNavigationBar(
+                currentIndex: _tabIndex,
+                onTap: _onSelectTab,
+                backgroundColor: Colors.black,
+                selectedItemColor: Colors.white,
+                unselectedItemColor: Colors.white54,
+                type: BottomNavigationBarType.fixed,
+                items: const [
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.home_outlined),
+                    activeIcon: Icon(Icons.home_rounded),
+                    label: 'Home',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: _TikTokFeedIcon(active: false),
+                    activeIcon: _TikTokFeedIcon(active: true),
+                    label: 'Feed',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.bookmark_outline_rounded),
+                    activeIcon: Icon(Icons.bookmark_rounded),
+                    label: 'Saved',
+                  ),
+                ],
               ),
-            ),
-          ],
-        ),
-        bottomNavigationBar: IgnorePointer(
-          ignoring: _hideBottomBar,
-          child: AnimatedOpacity(
-            opacity: _hideBottomBar ? 0.0 : 1.0,
-            duration: const Duration(milliseconds: 250),
-            child: BottomNavigationBar(
-              currentIndex: _tabIndex,
-              onTap: _onSelectTab,
-              backgroundColor: Colors.black,
-              selectedItemColor: Colors.white,
-              unselectedItemColor: Colors.white54,
-              type: BottomNavigationBarType.fixed,
-              items: const [
-                BottomNavigationBarItem(
-                  icon: Icon(Icons.home_outlined),
-                  activeIcon: Icon(Icons.home_rounded),
-                  label: 'Home',
-                ),
-                BottomNavigationBarItem(
-                  icon: _TikTokFeedIcon(active: false),
-                  activeIcon: _TikTokFeedIcon(active: true),
-                  label: 'Feed',
-                ),
-                BottomNavigationBarItem(
-                  icon: Icon(Icons.bookmark_outline_rounded),
-                  activeIcon: Icon(Icons.bookmark_rounded),
-                  label: 'Saved',
-                ),
-              ],
             ),
           ),
         ),

@@ -7,6 +7,9 @@ Future<VideoSortOrder?> showSortOrderSheet(
   BuildContext context,
   VideoSortOrder activeOrder, {
   bool includeHistory = false,
+  VoidCallback? date,
+  String? dateLabel,
+  VoidCallback? sources,
 }) {
   return showModalBottomSheet<VideoSortOrder>(
     context: context,
@@ -26,7 +29,7 @@ Future<VideoSortOrder?> showSortOrderSheet(
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 child: Text(
-                  'Sort Feed By',
+                  'Filter & Sort',
                   style: TextStyle(
                     color: Colors.white,
                     fontSize: 17,
@@ -35,6 +38,28 @@ Future<VideoSortOrder?> showSortOrderSheet(
                 ),
               ),
               const SizedBox(height: 8),
+              if (date != null)
+                ListTile(
+                  leading: const Icon(Icons.calendar_today_outlined),
+                  title: const Text('Filter by date'),
+                  subtitle: Text(dateLabel ?? 'Any Date'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    date();
+                  },
+                ),
+              if (sources != null)
+                ListTile(
+                  leading: const Icon(Icons.photo_library_outlined),
+                  title: const Text('Photo sources'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    sources();
+                  },
+                ),
+              if (date != null || sources != null) const Divider(),
               for (final order in VideoSortOrder.values)
                 if (includeHistory || order != VideoSortOrder.history)
                   ListTile(
@@ -48,7 +73,9 @@ Future<VideoSortOrder?> showSortOrderSheet(
                           : Colors.white70,
                     ),
                     title: Text(
-                      order.label,
+                      order == VideoSortOrder.random && order == activeOrder
+                          ? 'Shuffle again'
+                          : order.label,
                       style: TextStyle(
                         color: order == activeOrder
                             ? const Color(0xFFFF2C55)
@@ -58,20 +85,26 @@ Future<VideoSortOrder?> showSortOrderSheet(
                             : FontWeight.w500,
                       ),
                     ),
-                    subtitle: Text(
-                      order.description,
-                      style: const TextStyle(
-                        color: Colors.white54,
-                        fontSize: 12,
-                      ),
-                    ),
+                    subtitle: order.description.isEmpty
+                        ? null
+                        : Text(
+                            order.description,
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 12,
+                            ),
+                          ),
                     trailing: order == activeOrder
                         ? const Icon(
                             Icons.check_rounded,
                             color: Color(0xFFFF2C55),
                           )
                         : null,
-                    onTap: () => Navigator.of(sheetContext).pop(order),
+                    onTap: () => Navigator.of(sheetContext).pop(
+                      order != activeOrder || order == VideoSortOrder.random
+                          ? order
+                          : null,
+                    ),
                   ),
             ],
           ),
@@ -87,6 +120,8 @@ IconData _iconForSortOrder(VideoSortOrder order) {
       return Icons.history;
     case VideoSortOrder.date:
       return Icons.calendar_today_rounded;
+    case VideoSortOrder.oldest:
+      return Icons.calendar_month_outlined;
     case VideoSortOrder.name:
       return Icons.sort_by_alpha_rounded;
     case VideoSortOrder.size:

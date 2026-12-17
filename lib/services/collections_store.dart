@@ -72,7 +72,15 @@ class CollectionsStore extends ChangeNotifier {
   /// Returns `true` if [name] is valid (non-empty and not reserved "Liked").
   static bool isValidCollectionName(String name) {
     final trimmed = name.trim();
-    return trimmed.isNotEmpty && trimmed.toLowerCase() != 'liked';
+    return trimmed.isNotEmpty && !reserved(trimmed);
+  }
+
+  static bool reserved(String name) {
+    return const {
+      'liked',
+      'liked videos',
+      'liked photos',
+    }.contains(name.trim().toLowerCase());
   }
 
   Future<void> load({Database? database}) async {
@@ -140,7 +148,7 @@ class CollectionsStore extends ChangeNotifier {
 
   Future<void> addVideosToCollection(String name, Iterable<String> ids) async {
     final key = _findKeyCaseInsensitive(name) ?? name.trim();
-    if (!isValidCollectionName(key)) return;
+    if (!_collections.containsKey(key) && !isValidCollectionName(key)) return;
     final list = _collections.putIfAbsent(key, () => <String>{});
     final added = ids.where(list.add).toList();
     if (added.isEmpty) return;
@@ -211,6 +219,7 @@ class CollectionsStore extends ChangeNotifier {
       });
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('album_sort_$collectionName');
+      await prefs.remove('album_mode_$collectionName');
     }
   }
 

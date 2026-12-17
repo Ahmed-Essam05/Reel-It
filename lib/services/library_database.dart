@@ -13,9 +13,10 @@ Future<Database> openLibraryDatabase({
   return (factory ?? databaseFactory).openDatabase(
     path,
     options: OpenDatabaseOptions(
-      version: 2,
+      version: 3,
       onUpgrade: (db, old, _) async {
         if (old < 2) await _addPlayback(db);
+        if (old < 3) await _addPhotos(db);
       },
       onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: (db, _) async {
@@ -40,6 +41,7 @@ Future<Database> openLibraryDatabase({
         );
         await db.execute('CREATE TABLE snapshot (revision TEXT NOT NULL)');
         await _addPlayback(db);
+        await _addPhotos(db);
         final batch = db.batch();
         for (final id
             in prefs.getStringList('liked_video_ids') ?? const <String>[]) {
@@ -92,5 +94,24 @@ Future<void> _addPlayback(Database db) async {
   );
   await db.execute(
     'CREATE TABLE history (id TEXT PRIMARY KEY, position INTEGER NOT NULL)',
+  );
+}
+
+// Photo metadata is disposable. Likes, members and history keep their original
+// row order and numeric video IDs, including during a direct v1 upgrade.
+Future<void> _addPhotos(Database db) async {
+  await db.execute('''CREATE TABLE photos (
+    id TEXT PRIMARY KEY, title TEXT, bytes INTEGER, created INTEGER,
+    modified INTEGER, duration INTEGER, width INTEGER, height INTEGER,
+    mime TEXT, folder TEXT, orientation INTEGER)''');
+  await db.execute('CREATE TABLE photo_snapshot (revision TEXT NOT NULL)');
+  await db.execute(
+    'CREATE INDEX photo_date ON photos(created DESC, title COLLATE NOCASE)',
+  );
+  await db.execute(
+    'CREATE INDEX photo_size ON photos(bytes DESC, created DESC)',
+  );
+  await db.execute(
+    'CREATE INDEX photo_name ON photos(title COLLATE NOCASE, created DESC)',
   );
 }

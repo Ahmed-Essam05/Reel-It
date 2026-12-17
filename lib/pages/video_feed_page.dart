@@ -7,9 +7,12 @@ import 'package:video_player/video_player.dart';
 
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
+import '../services/media.dart';
 import '../services/playback_store.dart';
 import '../services/sort_store.dart';
+import '../services/thumbnail_cache.dart';
 import '../services/video_library_service.dart';
+import '../widgets/media_controls.dart';
 import '../widgets/save_collection_sheet.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_feed_item.dart';
@@ -24,6 +27,9 @@ class VideoFeedPage extends StatefulWidget {
     required this.videos,
     required this.likesStore,
     this.playback,
+    this.photos,
+    this.mode = MediaMode.videos,
+    this.retryPhotos,
     this.collectionsStore,
     this.initialIndex = 0,
     this.isActive = true,
@@ -40,12 +46,16 @@ class VideoFeedPage extends StatefulWidget {
   final List<AssetEntity> videos;
   final LikesStore likesStore;
   final PlaybackStore? playback;
+  final PhotoSettings? photos;
+  final MediaMode mode;
+  final VoidCallback? retryPhotos;
   final CollectionsStore? collectionsStore;
   final int initialIndex;
   final bool isActive;
   final bool showBackButton;
   final VideoSortOrder? sortOrder;
-  final Future<void> Function(VideoSortOrder order)? onSelectSortOrder;
+  final Future<void> Function(VideoSortOrder order, String? currentId)?
+  onSelectSortOrder;
   final Future<bool> Function(AssetEntity asset)? onShareVideo;
   final Future<bool> Function(AssetEntity asset, String newName)? onRenameVideo;
   final Future<bool> Function(AssetEntity asset)? onDeleteVideo;
@@ -72,9 +82,10 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   final _failed = <String>{};
 
   String? get _currentId =>
-      widget.videos.isEmpty ? null : widget.videos[_currentIndex].id;
+      widget.videos.isEmpty ? null : widget.videos[_currentIndex].mediaKey;
   bool _zoomed = false;
   bool _userPaused = false;
+  VideoSortOrder? _pendingSort;
   bool _boosting = false;
   bool _playingBeforeBoost = false;
   VideoPlayerController? _visiblePlayer;
@@ -85,6 +96,183 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   double get _speed => widget.playback?.speed ?? 1;
 
   bool _keepingScreenOn = false;
+  final _anchors = <MediaMode, ({String? id, int index})>{};
+  Timer? _slide;
+  String? _ready;
+  final _pointers = <int>{};
+  bool get _photo =>
+      widget.videos.isNotEmpty && widget.videos[_currentIndex].isPhoto;
+  bool get _selector =>
+      !widget.showBackButton && widget.photos?.enabled == true;
+  void _screen(bool value) {
+    if (_keepingScreenOn == value) return;
+    _keepingScreenOn = value;
+    unawaited(VideoLibraryService.setKeepScreenOn(value));
+  }
+
+  void _pauseSlide() {
+    _slide?.cancel();
+    _slide = null;
+    if (_visiblePlayer?.value.isPlaying != true) _screen(false);
+  }
+
+  void _schedule() {
+    _pauseSlide();
+    if (!mounted ||
+        widget.photos?.checking == true ||
+        !_foreground ||
+        !widget.isActive ||
+        _modalOpen ||
+        _zoomed ||
+        _pointers.isNotEmpty ||
+        widget.mode != MediaMode.photos ||
+        !_photo ||
+        _ready != _currentId ||
+        widget.photos?.enabled != true ||
+        !widget.photos!.slideshow ||
+        _currentIndex + 1 >= widget.videos.length) {
+      return;
+    }
+    _screen(true);
+    _slide = Timer(Duration(seconds: widget.photos!.seconds), () {
+      _pauseSlide();
+      if (_pageController.hasClients) {
+        _pageController.nextPage(
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeInOut,
+        );
+      }
+    });
+  }
+
+  void _sheet(bool open) {
+    if (!mounted) return;
+    _modalOpen = open;
+    _schedule();
+  }
+
+  void _touchEnd(PointerEvent event) {
+    _pointers.remove(event.pointer);
+    _schedule();
+  }
+
+  void _photoChanged() {
+    if (widget.showBackButton &&
+        widget.mode == MediaMode.photos &&
+        widget.photos?.enabled == false) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.pop(context);
+        }
+      });
+    }
+    if (widget.photos?.checking == false && _foreground && widget.isActive) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncControllersAround(_currentIndex);
+      });
+    }
+    _schedule();
+    setState(() {});
+  }
+
+  Widget _modes() => MediaControls(
+    mode: widget.mode,
+
+    select: widget.photos!.feed.select,
+    onSheet: _sheet,
+  );
+  Future<void> _sources() async {
+    _sheet(true);
+    await showPhotoSources(context, widget.photos!.feed);
+    _sheet(false);
+  }
+
+  Future<void> _speedPicker() async {
+    _sheet(true);
+    final speed = await chooseSpeed(context, _speed);
+    if (mounted && speed != null) await widget.playback!.setSpeed(speed);
+    if (!mounted) return;
+    _sheet(false);
+    _syncControllersAround(_currentIndex);
+  }
+
+  Future<void> _rename(AssetEntity asset) async {
+    _sheet(true);
+    try {
+      final name = await askFileName(context, asset);
+      if (!mounted || name == null || asset.mediaKey != _currentId) return;
+      final ok = await widget.onRenameVideo!(asset, name);
+      if (mounted && !ok) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Could not rename file.')));
+      }
+    } finally {
+      if (mounted) {
+        _sheet(false);
+        _syncControllersAround(_currentIndex);
+      }
+    }
+  }
+
+  Future<void> _wallpaper(AssetEntity asset) async {
+    _sheet(true);
+    final opened = await VideoLibraryService.wallpaper(asset);
+    if (!mounted) return;
+    _sheet(false);
+    if (!opened) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Wallpaper preview unavailable.')),
+      );
+    }
+  }
+
+  Future<void> _quickActions(AssetEntity asset) async {
+    _sheet(true);
+    final action = await showModalBottomSheet<VoidCallback>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) {
+        Widget entry(String name, IconData icon, VoidCallback callback) =>
+            ListTile(
+              leading: Icon(icon),
+              title: Text(name),
+              onTap: () => Navigator.pop(context, callback),
+            );
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              entry('Info', Icons.info_outline, () => _openInfoSheet(asset)),
+              if (widget.onRenameVideo != null)
+                entry('Rename', Icons.edit_outlined, () => _rename(asset)),
+              if (!asset.isPhoto && widget.playback != null)
+                entry('Playback speed', Icons.speed, _speedPicker),
+              if (asset.isPhoto)
+                entry(
+                  'Set as wallpaper',
+                  Icons.wallpaper,
+                  () => _wallpaper(asset),
+                ),
+              if (widget.onSelectSortOrder != null)
+                entry('Sort', Icons.sort, _showSortSheet),
+              if (_selector && widget.mode != MediaMode.videos)
+                entry('Photo sources', Icons.photo_library_outlined, _sources),
+              if (widget.onDeleteVideo != null)
+                entry(
+                  'Delete',
+                  Icons.delete_outline,
+                  () => _confirmAndDelete(asset),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!mounted) return;
+    _sheet(false);
+    if (_currentId == asset.mediaKey) action?.call();
+  }
 
   late int _currentIndex;
   bool _isMuted = false;
@@ -98,6 +286,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     _currentIndex = widget.videos.isEmpty
         ? 0
         : widget.initialIndex.clamp(0, widget.videos.length - 1);
+    widget.photos?.addListener(_photoChanged);
     widget.playback?.addListener(_preferencesChanged);
     _restoreOnOpen();
     _pageController = PageController(
@@ -117,7 +306,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     final store = widget.playback;
     if (store == null || !store.continueWatching) return;
     if (!widget.showBackButton && store.latest != null) {
-      final index = widget.videos.indexWhere((v) => v.id == store.latest);
+      final index = widget.videos.indexWhere((v) => v.mediaKey == store.latest);
       if (index >= 0) _currentIndex = index;
     }
     _resumeId = _currentId;
@@ -138,25 +327,63 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   @override
   void didUpdateWidget(covariant VideoFeedPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.videos == widget.videos &&
+    if (oldWidget.mode == widget.mode &&
+        oldWidget.videos == widget.videos &&
         oldWidget.isActive == widget.isActive &&
         oldWidget.sortOrder == widget.sortOrder) {
       return;
     }
     final oldId = oldWidget.videos.isEmpty
         ? null
-        : oldWidget.videos[_currentIndex].id;
+        : oldWidget.videos[_currentIndex].mediaKey;
     final oldIndex = _currentIndex;
-    if (widget.videos.isEmpty) {
+    if (oldWidget.mode != widget.mode && !widget.showBackButton) {
+      _anchors[oldWidget.mode] = (id: oldId, index: oldIndex);
+    }
+    if (_pendingSort != null &&
+        widget.sortOrder == _pendingSort &&
+        oldWidget.videos != widget.videos) {
+      _pendingSort = null;
+      _direction = 1;
+      _currentIndex = 0;
+    } else if (widget.videos.isEmpty) {
       _currentIndex = 0;
     } else if (_currentIndex >= widget.videos.length ||
-        widget.videos[_currentIndex].id != oldId) {
-      final retained = widget.videos.indexWhere((v) => v.id == oldId);
+        widget.videos[_currentIndex].mediaKey != oldId) {
+      final retained = widget.videos.indexWhere((v) => v.mediaKey == oldId);
       _currentIndex = retained >= 0
           ? retained
           : oldIndex.clamp(0, widget.videos.length - 1);
     }
+    if (oldWidget.mode != widget.mode &&
+        !widget.showBackButton &&
+        widget.videos.isNotEmpty) {
+      final anchor = _anchors[widget.mode];
+      final i = widget.videos.indexWhere((a) => a.mediaKey == anchor?.id);
+      _currentIndex = i >= 0
+          ? i
+          : (anchor?.index ?? 0).clamp(0, widget.videos.length - 1);
+    }
+    if (widget.videos.isEmpty &&
+        widget.showBackButton &&
+        oldWidget.videos.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            widget.videos.isEmpty &&
+            ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.pop(context);
+        }
+      });
+    }
     _restoreOnOpen();
+    if (oldId != _currentId ||
+        (oldWidget.videos.isNotEmpty &&
+            widget.videos.isNotEmpty &&
+            oldWidget.videos[oldIndex].modifiedDateSecond !=
+                widget.videos[_currentIndex].modifiedDateSecond)) {
+      _ready = null;
+    }
+    _schedule();
     if (oldIndex != _currentIndex) _zoomed = false;
     if (oldId != _currentId) {
       _resetBoost(oldId);
@@ -173,8 +400,9 @@ class _VideoFeedPageState extends State<VideoFeedPage>
       });
     }
     if (!widget.isActive || widget.videos.isEmpty) {
+      _ready = null;
       _releasePlayers(oldId);
-      if (_hideOverlays) {
+      if (_hideOverlays && widget.videos.isEmpty) {
         _hideOverlays = false;
         unawaited(_systemBars(false));
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -183,7 +411,18 @@ class _VideoFeedPageState extends State<VideoFeedPage>
           }
         });
       }
+      if (_hideOverlays && oldWidget.isActive && !widget.isActive) {
+        unawaited(_systemBars(false));
+      }
     } else {
+      if (_hideOverlays && !oldWidget.isActive) {
+        unawaited(_systemBars(true));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.isActive) {
+            widget.onOverlaysVisibilityChanged?.call(true);
+          }
+        });
+      }
       if (oldId != _currentId) _controllers[oldId]?.pause();
       _syncControllersAround(_currentIndex);
     }
@@ -193,10 +432,15 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
     if (!_foreground) {
+      _ready = null;
+      _pointers.clear();
+      _pauseSlide();
       _releasePlayers(_currentId);
       if (mounted) setState(() {});
     } else if (widget.isActive) {
       if (_hideOverlays) unawaited(_systemBars(true));
+      _schedule();
+      setState(() {});
       _syncControllersAround(_currentIndex);
     }
   }
@@ -212,8 +456,10 @@ class _VideoFeedPageState extends State<VideoFeedPage>
 
   @override
   void dispose() {
-    if (_hideOverlays) unawaited(_systemBars(false));
+    if (_hideOverlays && widget.isActive) unawaited(_systemBars(false));
     WidgetsBinding.instance.removeObserver(this);
+    _pauseSlide();
+    widget.photos?.removeListener(_photoChanged);
     widget.playback?.removeListener(_preferencesChanged);
     _pageController.dispose();
     _disposeAllControllers();
@@ -273,8 +519,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     }
     if (playing == _keepingScreenOn) return;
     if (!playing) _savePosition();
-    _keepingScreenOn = playing;
-    unawaited(VideoLibraryService.setKeepScreenOn(playing));
+    _screen(playing || _slide != null);
   }
 
   Future<void> _systemBars(bool fullscreen) async {
@@ -313,6 +558,9 @@ class _VideoFeedPageState extends State<VideoFeedPage>
 
   void _onPageChanged(int index) {
     if (index >= widget.videos.length || index == _currentIndex) return;
+    _ready = null;
+    _zoomed = false;
+    _pauseSlide();
     _resetBoost(_currentId);
     _controllers[_currentId]?.pause();
     _userPaused = false;
@@ -323,14 +571,22 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   void _syncControllersAround(int center) {
-    if (!widget.isActive || !_foreground || widget.videos.isEmpty) return;
+    if (!widget.isActive ||
+        !_foreground ||
+        widget.photos?.checking == true ||
+        widget.videos.isEmpty) {
+      return;
+    }
     final current = widget.videos[center];
     final neighbors = [
       for (final i in [center + _direction, center - _direction])
         if (i >= 0 && i < widget.videos.length) widget.videos[i],
     ];
-    final keep = {current.id, for (final asset in neighbors) asset.id};
-    if (_visibleId != current.id) _watchPlayback(null);
+    final keep = {
+      current.mediaKey,
+      for (final asset in neighbors) asset.mediaKey,
+    };
+    if (_visibleId != current.mediaKey) _watchPlayback(null);
     _failed.retainAll(keep);
     for (final id
         in _initializing.keys.where((id) => !keep.contains(id)).toList()) {
@@ -340,18 +596,30 @@ class _VideoFeedPageState extends State<VideoFeedPage>
         in _controllers.keys.where((id) => !keep.contains(id)).toList()) {
       _controllers.remove(id)?.dispose();
     }
-    final player = _controllers[current.id];
+    final player = _controllers[current.mediaKey];
     _watchPlayback(player);
-    if (_failed.contains(current.id)) return;
-    if (player == null) {
+    if (current.isPhoto) {
+      if (_ready != current.mediaKey) return;
+    } else if (_failed.contains(current.mediaKey)) {
+      return;
+    }
+    if (!current.isPhoto && player == null) {
       _prepare(current);
       return;
     }
-    if (!_userPaused && !_modalOpen && !player.value.isPlaying) {
+    if (player != null &&
+        !_userPaused &&
+        !_modalOpen &&
+        !player.value.isPlaying) {
       player.play();
     }
+    for (final asset in neighbors.where((a) => a.isPhoto)) {
+      unawaited(ThumbnailCache.shared.load(asset, 720).catchError((_) => null));
+    }
     for (final asset in neighbors) {
-      if (_controllers.containsKey(asset.id) || _failed.contains(asset.id)) {
+      if (asset.isPhoto) continue;
+      if (_controllers.containsKey(asset.mediaKey) ||
+          _failed.contains(asset.mediaKey)) {
         continue;
       }
       _prepare(asset);
@@ -360,7 +628,8 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   Future<void> _prepare(AssetEntity asset) async {
-    final id = asset.id;
+    if (asset.isPhoto) return;
+    final id = asset.mediaKey;
     if (_controllers.containsKey(id) || _initializing.containsKey(id)) return;
     final request = _PlayerRequest();
     _initializing[id] = request;
@@ -454,10 +723,10 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   void _togglePlayPause(AssetEntity asset) {
-    final controller = _controllers[asset.id];
+    final controller = _controllers[asset.mediaKey];
     if (controller == null || !controller.value.isInitialized) return;
 
-    if (asset.id != _currentId) return;
+    if (asset.mediaKey != _currentId) return;
     if (_userPaused) {
       _userPaused = false;
       if (widget.isActive) {
@@ -482,31 +751,31 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   Future<void> _shareVideo(AssetEntity asset) async {
     final onShare = widget.onShareVideo;
     if (onShare == null) return;
-    final ok = await onShare(asset);
+    _sheet(true);
+    final ok = await onShare(asset).whenComplete(() => _sheet(false));
     if (!ok && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Could not share video.')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Could not share file.')));
     }
   }
 
   Future<void> _openSaveSheet(AssetEntity asset) async {
     final store = widget.collectionsStore;
     if (store == null) return;
-    _modalOpen = true;
+    _sheet(true);
     await showSaveToCollectionSheet(context, store, asset);
-    _modalOpen = false;
+    if (mounted) _sheet(false);
     if (mounted) _syncControllersAround(_currentIndex);
   }
 
   Future<void> _openInfoSheet(AssetEntity asset) async {
-    _modalOpen = true;
+    _sheet(true);
     await showVideoInfoSheet(
       context,
       asset,
       onRenameVideo: widget.onRenameVideo,
     );
-    _modalOpen = false;
+    if (mounted) _sheet(false);
     if (mounted) {
       // A system write prompt may have recreated the player behind the sheet.
       _syncControllersAround(_currentIndex);
@@ -517,7 +786,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     final onDelete = widget.onDeleteVideo;
     if (onDelete == null) return;
 
-    _modalOpen = true;
+    _sheet(true);
 
     var deleted = false;
     try {
@@ -530,9 +799,9 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     } on PlatformException catch (error) {
       debugPrint('Could not delete video: $error');
     } finally {
-      _modalOpen = false;
+      if (mounted) _sheet(false);
       // Android consent may have disposed and replaced the original player.
-      if (mounted && (!deleted || _currentId != asset.id)) {
+      if (mounted && (!deleted || _currentId != asset.mediaKey)) {
         _syncControllersAround(_currentIndex);
       }
     }
@@ -541,35 +810,70 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     if (!deleted) {
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('Could not delete video.')));
+      ).showSnackBar(const SnackBar(content: Text('Could not delete file.')));
       return;
     }
 
     ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('Video deleted.')));
-
-    if (widget.showBackButton && widget.videos.isEmpty) {
-      Navigator.of(context).pop();
-    }
+        .showSnackBar(const SnackBar(content: Text('File deleted.')));
   }
 
   Future<void> _showSortSheet() async {
     final onSelect = widget.onSelectSortOrder;
     if (onSelect == null) return;
     final order = widget.sortOrder ?? VideoSortOrder.date;
+    _sheet(true);
     final selected = await showSortOrderSheet(
       context,
       order,
       includeHistory: widget.includeHistory,
     );
-    if (mounted && selected != null && selected != order) {
-      await onSelect(selected);
+    if (mounted) _sheet(false);
+    if (mounted && selected != null) {
+      _pendingSort = selected;
+      await onSelect(selected, _currentId);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     if (widget.videos.isEmpty) {
+      if (_selector) {
+        return SafeArea(
+          child: Column(
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _modes(),
+                  if (widget.mode != MediaMode.videos)
+                    IconButton(
+                      tooltip: 'Photo sources',
+                      icon: const Icon(Icons.tune),
+                      onPressed: _sources,
+                    ),
+                ],
+              ),
+              Expanded(
+                child: Center(
+                  child: Text(
+                    widget.photos!.error ??
+                        (widget.photos!.loading &&
+                                widget.mode != MediaMode.videos
+                            ? 'Loading photos…'
+                            : 'No ${widget.mode.noun}s to show. Check filters and folders.'),
+                  ),
+                ),
+              ),
+              if (widget.photos!.error != null)
+                TextButton(
+                  onPressed: widget.retryPhotos,
+                  child: const Text('Retry'),
+                ),
+            ],
+          ),
+        );
+      }
       if (widget.playback?.hidden.isNotEmpty == true &&
           !widget.showBackButton) {
         return const Center(
@@ -596,58 +900,91 @@ class _VideoFeedPageState extends State<VideoFeedPage>
       builder: (context, _) {
         return Stack(
           children: [
-            PageView.builder(
-              controller: _pageController,
-              physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
-              scrollDirection: Axis.vertical,
-              itemCount: widget.videos.length,
-              onPageChanged: _onPageChanged,
-              itemBuilder: (context, index) {
-                final asset = widget.videos[index];
-                return VideoFeedItem(
-                  key: ValueKey(asset.id),
-                  asset: asset,
-                  controller: _controllers[asset.id],
-                  edgeSeek: widget.playback?.edgeSeek ?? true,
-                  boosting: index == _currentIndex && _boosting,
-                  onBoost: (enabled) => _setBoost(asset.id, enabled),
-                  onZoomChanged: (zoomed) {
-                    if (asset.id == _currentId) {
-                      setState(() => _zoomed = zoomed);
-                    }
-                  },
-                  onRetry: !_failed.contains(asset.id)
-                      ? null
-                      : () {
-                          setState(() => _failed.remove(asset.id));
-                          _syncControllersAround(_currentIndex);
-                        },
-                  isLiked: widget.likesStore.isLiked(asset.id),
-                  isSaved:
-                      widget.collectionsStore?.isSavedInAnyCollection(
-                        asset.id,
-                      ) ??
-                      false,
-                  isPaused: index == _currentIndex && _userPaused,
-                  hideOverlays: _hideOverlays,
-                  onTogglePlayPause: () => _togglePlayPause(asset),
-                  onToggleFullscreen: _toggleFullscreen,
-                  seekSeconds: widget.playback?.seekSeconds ?? 10,
-                  onToggleLike: () => widget.likesStore.toggleLike(asset.id),
-                  onDoubleTapLike: () => widget.likesStore.like(asset.id),
-                  onSave: widget.collectionsStore != null
-                      ? () => _openSaveSheet(asset)
-                      : null,
-                  onShare: widget.onShareVideo != null
-                      ? () => _shareVideo(asset)
-                      : null,
-                  onInfo: () => _openInfoSheet(asset),
-                  onDelete: widget.onDeleteVideo != null
-                      ? () => _confirmAndDelete(asset)
-                      : null,
-                );
+            Listener(
+              onPointerDown: (e) {
+                _pointers.add(e.pointer);
+                _pauseSlide();
               },
+              onPointerUp: _touchEnd,
+              onPointerCancel: _touchEnd,
+              child: PageView.builder(
+                controller: _pageController,
+                physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
+                scrollDirection: Axis.vertical,
+                itemCount: widget.videos.length,
+                onPageChanged: _onPageChanged,
+                itemBuilder: (context, index) {
+                  final asset = widget.videos[index];
+                  if (asset.isPhoto &&
+                      (!widget.isActive ||
+                          !_foreground ||
+                          widget.photos?.enabled == false ||
+                          widget.photos?.checking == true)) {
+                    return const SizedBox.shrink();
+                  }
+                  return VideoFeedItem(
+                    key: ValueKey(asset.mediaKey),
+                    asset: asset,
+                    current:
+                        index == _currentIndex &&
+                        widget.isActive &&
+                        _foreground,
+                    blur: widget.photos?.blurred ?? true,
+                    onQuickActions: () => _quickActions(asset),
+                    onPhotoReady: () {
+                      if (mounted && _currentId == asset.mediaKey) {
+                        _ready = _currentId;
+                        _schedule();
+                        _syncControllersAround(_currentIndex);
+                      }
+                    },
+                    controller: _controllers[asset.mediaKey],
+                    edgeSeek: widget.playback?.edgeSeek ?? true,
+                    boosting: index == _currentIndex && _boosting,
+                    onBoost: (enabled) => _setBoost(asset.mediaKey, enabled),
+                    onZoomChanged: (zoomed) {
+                      if (asset.mediaKey == _currentId) {
+                        setState(() => _zoomed = zoomed);
+                        _schedule();
+                      }
+                    },
+                    onRetry: !_failed.contains(asset.mediaKey)
+                        ? null
+                        : () {
+                            setState(() => _failed.remove(asset.mediaKey));
+                            _syncControllersAround(_currentIndex);
+                          },
+                    isLiked: widget.likesStore.isLiked(asset.mediaKey),
+                    isSaved:
+                        widget.collectionsStore?.isSavedInAnyCollection(
+                          asset.mediaKey,
+                        ) ??
+                        false,
+                    isPaused: index == _currentIndex && _userPaused,
+                    hideOverlays: _hideOverlays,
+                    onTogglePlayPause: () => _togglePlayPause(asset),
+                    onToggleFullscreen: _toggleFullscreen,
+                    seekSeconds: widget.playback?.seekSeconds ?? 10,
+                    onToggleLike: () =>
+                        widget.likesStore.toggleLike(asset.mediaKey),
+                    onDoubleTapLike: () =>
+                        widget.likesStore.like(asset.mediaKey),
+                    onSave: widget.collectionsStore != null
+                        ? () => _openSaveSheet(asset)
+                        : null,
+                    onShare: widget.onShareVideo != null
+                        ? () => _shareVideo(asset)
+                        : null,
+                  );
+                },
+              ),
             ),
+            if (_selector && !_hideOverlays && !_zoomed)
+              Positioned(
+                right: 12,
+                top: MediaQuery.paddingOf(context).top + 8,
+                child: _modes(),
+              ),
             if (widget.showBackButton)
               Positioned(
                 top: MediaQuery.of(context).padding.top + 8,
@@ -661,88 +998,34 @@ class _VideoFeedPageState extends State<VideoFeedPage>
                       style: IconButton.styleFrom(
                         backgroundColor: Colors.black45,
                       ),
+                      tooltip: 'Back',
                       icon: const Icon(Icons.arrow_back, color: Colors.white),
                       onPressed: () => Navigator.of(context).pop(),
                     ),
                   ),
                 ),
               ),
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 8,
-              left: widget.showBackButton ? 64 : 12,
-              child: IgnorePointer(
-                ignoring: _hideOverlays,
-                child: AnimatedOpacity(
-                  opacity: _hideOverlays ? 0.0 : 1.0,
-                  duration: const Duration(milliseconds: 250),
-                  child: IconButton(
-                    tooltip: _isMuted ? 'Unmute' : 'Mute',
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black45,
-                    ),
-                    icon: Icon(
-                      _isMuted
-                          ? Icons.volume_off_rounded
-                          : Icons.volume_up_rounded,
-                      color: Colors.white,
-                    ),
-                    onPressed: _toggleMute,
-                  ),
-                ),
-              ),
-            ),
-            if (widget.playback != null && !_boosting)
-              Positioned(
-                top: MediaQuery.paddingOf(context).top + 8,
-                left: widget.showBackButton ? 116 : 64,
-                child: IgnorePointer(
-                  ignoring: _hideOverlays,
-                  child: AnimatedOpacity(
-                    opacity: _hideOverlays ? 0 : 1,
-                    duration: const Duration(milliseconds: 250),
-                    child: TextButton(
-                      style: TextButton.styleFrom(
-                        backgroundColor: Colors.black45,
-                        foregroundColor: Colors.white,
-                      ),
-                      onPressed: () async {
-                        _modalOpen = true;
-                        final speed = await chooseSpeed(context, _speed);
-                        if (!mounted) return;
-                        _modalOpen = false;
-                        if (speed != null) {
-                          await widget.playback!.setSpeed(speed);
-                        }
-                        if (!mounted) return;
-                        _syncControllersAround(_currentIndex);
-                      },
-                      child: Text(speedLabel(_speed)),
-                    ),
-                  ),
-                ),
-              ),
-            if (widget.onSelectSortOrder != null)
+            if (!_photo)
               Positioned(
                 top: MediaQuery.of(context).padding.top + 8,
-                right: 12,
+                left: widget.showBackButton ? 64 : 12,
                 child: IgnorePointer(
                   ignoring: _hideOverlays,
                   child: AnimatedOpacity(
                     opacity: _hideOverlays ? 0.0 : 1.0,
                     duration: const Duration(milliseconds: 250),
                     child: IconButton(
-                      tooltip:
-                          'Sort: ${(widget.sortOrder ?? VideoSortOrder.date).label}',
+                      tooltip: _isMuted ? 'Unmute' : 'Mute',
                       style: IconButton.styleFrom(
                         backgroundColor: Colors.black45,
                       ),
                       icon: Icon(
-                        widget.sortOrder == VideoSortOrder.random
-                            ? Icons.shuffle_rounded
-                            : Icons.sort_rounded,
+                        _isMuted
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_up_rounded,
                         color: Colors.white,
                       ),
-                      onPressed: _showSortSheet,
+                      onPressed: _toggleMute,
                     ),
                   ),
                 ),

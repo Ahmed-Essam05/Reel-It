@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -5,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tiktok_video_gallery/pages/saved_library_page.dart';
+import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/collections_store.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/media.dart';
 import 'package:tiktok_video_gallery/services/thumbnail_cache.dart';
 import 'package:tiktok_video_gallery/services/video_index.dart';
 
@@ -177,6 +180,39 @@ void main() {
       await tester.pump();
       expect(video.counts.calls, 1);
       expect(find.text('1 video'), findsOneWidget);
+    },
+  );
+
+  test(
+    'same numeric IDs keep independent covers and discard a late photo decode',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final result = Completer<Uint8List>();
+      messenger.setMockMethodCallHandler(
+        CatalogSource.channel,
+        (call) async => result.future,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      final cache = ThumbnailCache();
+      final clip = _Video('5');
+      final image = AssetEntity(
+        id: '5',
+        typeInt: 1,
+        width: 1,
+        height: 1,
+        modifiedDateSecond: 1,
+      );
+      final cover = await cache.load(clip, 320);
+      final preview = cache.load(image, 320);
+      cache.evict(photoKey);
+      result.complete(Uint8List(6));
+      expect(await preview, isNull);
+      expect(cache.peek(image, 320), isNull);
+      expect(cache.peek(clip, 320), same(cover));
+      expect(VideoIndex([clip, image])['p:5'], same(image));
     },
   );
 }

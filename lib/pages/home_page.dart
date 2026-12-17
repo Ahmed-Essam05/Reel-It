@@ -6,9 +6,11 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
+import '../services/media.dart';
 import '../services/playback_store.dart';
 import '../services/sort_store.dart';
 import '../services/video_index.dart';
+import '../widgets/media_controls.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_grid_tile.dart';
 import '../widgets/video_selection.dart';
@@ -21,13 +23,16 @@ enum _DatePreset { any, today, last7Days, last30Days, custom }
 class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
+    this.photos,
+    this.mode = MediaMode.videos,
+    this.retryPhotos,
     this.playback,
     this.sortVideos,
     this.batch,
     required this.videos,
     this.loadingMore = false,
     this.onSettings,
-    this.onHistory,
+
     required this.likesStore,
     required this.sortOrder,
     required this.onSelectSortOrder,
@@ -40,10 +45,13 @@ class HomePage extends StatefulWidget {
     this.onDeleteVideo,
   });
 
+  final PhotoSettings? photos;
+  final MediaMode mode;
+  final VoidCallback? retryPhotos;
   final List<AssetEntity> videos;
   final bool loadingMore;
   final VoidCallback? onSettings;
-  final VoidCallback? onHistory;
+
   final PlaybackStore? playback;
   final Future<List<AssetEntity>> Function(List<AssetEntity>, VideoSortOrder)?
   sortVideos;
@@ -51,7 +59,12 @@ class HomePage extends StatefulWidget {
   final LikesStore likesStore;
   final CollectionsStore? collectionsStore;
   final VideoSortOrder sortOrder;
-  final Future<void> Function(VideoSortOrder order) onSelectSortOrder;
+  final Future<void> Function(
+    VideoSortOrder order,
+    List<AssetEntity> visible,
+    String? currentId,
+  )
+  onSelectSortOrder;
   final ValueListenable<int>? activeTabListenable;
   final int tabIndex;
   final ValueChanged<bool>? onOverlaysVisibilityChanged;
@@ -64,6 +77,41 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> with VideoSelection {
+  final _scroll = ScrollController(keepScrollOffset: false);
+  final _header = GlobalKey();
+  final _anchors = <MediaMode, ({String? key, int index, double offset})>{};
+  double get _stride => (MediaQuery.sizeOf(context).width - 8) / 3 * 14 / 9 + 2;
+  double get _top =>
+      (_header.currentContext?.findRenderObject() as RenderBox?)?.size.height ??
+      0;
+  void _remember(MediaMode mode, List<AssetEntity> items) {
+    if (!_scroll.hasClients) return;
+    final y = _scroll.offset;
+    final row = ((y - _top) / _stride).floor();
+    final index = row * 3;
+    final valid = index >= 0 && index < items.length;
+    _anchors[mode] = (
+      key: valid ? items[index].mediaKey : null,
+      index: index,
+      offset: valid ? y - _top - row * _stride : y,
+    );
+  }
+
+  void _restore(MediaMode mode) {
+    final anchor = _anchors[mode];
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || widget.mode != mode || !_scroll.hasClients) return;
+      var y = anchor?.offset ?? 0;
+      if (anchor != null && anchor.key != null) {
+        final items = _filteredVideos();
+        var i = items.indexWhere((a) => a.mediaKey == anchor.key);
+        if (i < 0) i = anchor.index;
+        y += _top + (i ~/ 3) * _stride;
+      }
+      _scroll.jumpTo(y.clamp(0.0, _scroll.position.maxScrollExtent));
+    });
+  }
+
   final TextEditingController _searchController = TextEditingController();
   Timer? _searchDebounce;
 
@@ -81,15 +129,22 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   String _searchQuery = '';
   DateTimeRange? _dateRange;
   String? _dateLabel;
+  bool _searching = false;
+  String? _dismissed;
   bool _feedOpen = false;
+  MediaMode _openedMode = MediaMode.videos;
   VideoSortOrder? _filteredOrder;
   int _feedRevision = 0;
 
-  Future<void> _refreshViewer() async {
+  Future<void> _refreshViewer({String? shuffleFrom}) async {
     final revision = ++_feedRevision;
     final items = _filteredVideos();
     final order = _filteredOrder;
-    final sorted = order == null
+    final sorted = order == VideoSortOrder.random
+        ? shuffleFrom != null
+              ? freshShuffle(items, _feedVideos.value, currentId: shuffleFrom)
+              : keepShuffle(_feedVideos.value, items)
+        : order == null
         ? items
         : await widget.sortVideos!(items, order);
     if (mounted && _feedOpen && revision == _feedRevision) {
@@ -97,13 +152,14 @@ class _HomePageState extends State<HomePage> with VideoSelection {
     }
   }
 
-  Future<void> _sortViewer(VideoSortOrder order) async {
+  Future<void> _sortViewer(VideoSortOrder order, String? currentId) async {
     if ((_searchQuery.trim().isNotEmpty || _dateRange != null) &&
         widget.sortVideos != null) {
       _filteredOrder = order;
-      await _refreshViewer();
+      await _refreshViewer(shuffleFrom: currentId);
     } else {
-      await widget.onSelectSortOrder(order);
+      await widget.onSelectSortOrder(order, widget.videos, currentId);
+      if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
     }
   }
 
@@ -112,6 +168,10 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   @override
   void didUpdateWidget(HomePage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.mode != widget.mode) {
+      _remember(oldWidget.mode, _filteredVideos(oldWidget.videos));
+      _restore(widget.mode);
+    }
     if (oldWidget.videos != widget.videos && _feedOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _feedOpen) _refreshViewer();
@@ -121,17 +181,19 @@ class _HomePageState extends State<HomePage> with VideoSelection {
 
   @override
   void dispose() {
+    _scroll.dispose();
     _feedVideos.dispose();
     _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
   }
 
-  List<AssetEntity> _filteredVideos() {
+  List<AssetEntity> _filteredVideos([List<AssetEntity>? source]) {
+    final items = source ?? widget.videos;
     final query = _searchQuery.trim().toLowerCase();
     final range = _dateRange;
     if (query.isEmpty && range == null) {
-      return widget.videos;
+      return items;
     }
 
     final start = range == null
@@ -149,7 +211,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
             999,
           );
 
-    return widget.videos
+    return items
         .where((video) {
           if (query.isNotEmpty) {
             final title = normalizedTitle(video);
@@ -167,9 +229,20 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   }
 
   Future<void> _openSortSheet() async {
-    final selected = await showSortOrderSheet(context, widget.sortOrder);
-    if (selected != null && selected != widget.sortOrder) {
-      await widget.onSelectSortOrder(selected);
+    final selected = await showSortOrderSheet(
+      context,
+      widget.sortOrder,
+      date: _openDateFilterSheet,
+      dateLabel: _dateLabel,
+      sources: widget.photos?.enabled == true && widget.mode != MediaMode.videos
+          ? () => showPhotoSources(context, widget.photos!.home)
+          : null,
+    );
+    if (mounted && selected != null) {
+      await widget.onSelectSortOrder(selected, _filteredVideos(), null);
+      if (mounted && _scroll.hasClients) {
+        _scroll.jumpTo(0);
+      }
     }
   }
 
@@ -351,6 +424,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   Future<void> _openVideoFromIndex(List<AssetEntity> list, int index) async {
     _filteredOrder = null;
     _feedOpen = true;
+    _openedMode = widget.mode;
     _feedVideos.value = list;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -359,6 +433,8 @@ class _HomePageState extends State<HomePage> with VideoSelection {
           builder: (routeContext, routeVideos, _) {
             Widget buildFeed(bool isActive) {
               return VideoFeedPage(
+                photos: widget.photos,
+                mode: _openedMode,
                 playback: widget.playback,
                 videos: routeVideos,
                 likesStore: widget.likesStore,
@@ -377,7 +453,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                         final ok = await widget.onDeleteVideo!(deletedAsset);
                         if (ok && routeContext.mounted) {
                           _feedVideos.value = _feedVideos.value
-                              .where((v) => v.id != deletedAsset.id)
+                              .where((v) => v.mediaKey != deletedAsset.mediaKey)
                               .toList(growable: false);
                           if (_feedVideos.value.isEmpty) {
                             Navigator.of(routeContext).pop();
@@ -411,6 +487,10 @@ class _HomePageState extends State<HomePage> with VideoSelection {
   @override
   Widget build(BuildContext context) {
     final filtered = _filteredVideos();
+    final mode = widget.mode;
+    final noun = mode.noun;
+    final photos = widget.photos;
+    final showPhotos = photos != null && photos.enabled;
     final hasActiveFilter =
         _searchQuery.trim().isNotEmpty || _dateRange != null;
 
@@ -429,10 +509,12 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                 ),
               Expanded(
                 child: CustomScrollView(
+                  controller: _scroll,
                   slivers: [
                     if (!selecting)
                       SliverToBoxAdapter(
                         child: Padding(
+                          key: _header,
                           padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -444,21 +526,31 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                        const Text(
-                                          'All Videos',
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 22,
-                                            fontWeight: FontWeight.w700,
+                                        if (showPhotos)
+                                          MediaControls(
+                                            mode: mode,
+                                            select: photos.home.select,
+                                          )
+                                        else
+                                          Text(
+                                            'All Videos',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 22,
+                                              fontWeight: FontWeight.w700,
+                                            ),
                                           ),
-                                        ),
                                         const SizedBox(height: 2),
                                         Text(
-                                          widget.loadingMore
-                                              ? 'Loading library… ${widget.videos.length} videos loaded'
+                                          (widget.loadingMore ||
+                                                  (mode != MediaMode.videos &&
+                                                      photos?.loading == true))
+                                              ? 'Loading library… ${mode.count(widget.videos.length)} loaded'
                                               : hasActiveFilter
-                                              ? '${filtered.length} of ${widget.videos.length} videos'
-                                              : '${widget.videos.length} ${widget.videos.length == 1 ? 'video' : 'videos'} on device',
+                                              ? '${filtered.length} of ${widget.videos.length} ${noun}s'
+                                              : '${mode.count(widget.videos.length)} on device',
                                           style: const TextStyle(
                                             color: Colors.white54,
                                             fontSize: 13,
@@ -467,50 +559,75 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                       ],
                                     ),
                                   ),
-                                  ActionChip(
-                                    avatar: Icon(
-                                      widget.sortOrder == VideoSortOrder.random
-                                          ? Icons.shuffle_rounded
-                                          : Icons.sort_rounded,
-                                      size: 18,
-                                      color: Colors.white,
+                                  IconButton(
+                                    tooltip: _searching
+                                        ? 'Close search'
+                                        : 'Search',
+                                    icon: Icon(
+                                      _searching ? Icons.close : Icons.search,
                                     ),
-                                    label: Text(
-                                      widget.sortOrder.label,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    backgroundColor: Colors.grey.shade900,
-                                    side: const BorderSide(
-                                      color: Colors.white24,
-                                    ),
+                                    onPressed: () {
+                                      _searchDebounce?.cancel();
+                                      setState(() {
+                                        _searching = !_searching;
+                                        _searchController.clear();
+                                        _searchQuery = '';
+                                      });
+                                    },
+                                  ),
+                                  FilterButton(
+                                    active:
+                                        _dateRange != null ||
+                                        (showPhotos &&
+                                            mode != MediaMode.videos &&
+                                            photos.home.sources.length !=
+                                                PhotoSource.values.length),
                                     onPressed: _openSortSheet,
                                   ),
+                                  if (widget.onSettings != null)
+                                    IconButton(
+                                      tooltip: 'Settings',
+                                      onPressed: widget.onSettings,
+                                      icon: const Icon(Icons.settings_outlined),
+                                    ),
                                 ],
                               ),
-                              if (widget.onSettings != null ||
-                                  widget.onHistory != null)
-                                Row(
-                                  children: [
-                                    if (widget.onHistory != null)
-                                      TextButton.icon(
-                                        onPressed: widget.onHistory,
-                                        icon: const Icon(Icons.history),
-                                        label: const Text('Watch history'),
+                              if (_searching)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 8),
+                                  child: TextField(
+                                    autofocus: true,
+                                    controller: _searchController,
+                                    onChanged: _onSearchChanged,
+                                    decoration: InputDecoration(
+                                      hintText: 'Search ${noun}s by name...',
+                                      filled: true,
+                                      fillColor: const Color(0xff1c1c20),
+                                      border: OutlineInputBorder(
+                                        borderSide: BorderSide.none,
+                                        borderRadius: BorderRadius.circular(14),
                                       ),
-                                    const Spacer(),
-                                    if (widget.onSettings != null)
-                                      IconButton(
-                                        tooltip: 'Settings',
-                                        onPressed: widget.onSettings,
-                                        icon: const Icon(
-                                          Icons.settings_outlined,
-                                        ),
+                                      prefixIcon: const Icon(Icons.search),
+                                      suffixIcon: IconButton(
+                                        tooltip: 'Clear search',
+                                        icon: const Icon(Icons.clear_rounded),
+                                        onPressed: () {
+                                          _searchController.clear();
+                                          _onSearchChanged('');
+                                        },
                                       ),
-                                  ],
+                                    ),
+                                  ),
                                 ),
+                              if (showPhotos && photos.error != null)
+                                ListTile(
+                                  title: Text(photos.error!),
+                                  trailing: TextButton(
+                                    onPressed: widget.retryPhotos,
+                                    child: const Text('Retry'),
+                                  ),
+                                ),
+
                               if (widget.playback != null && !hasActiveFilter)
                                 ListenableBuilder(
                                   listenable: Listenable.merge([
@@ -520,7 +637,9 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                   builder: (_, _) {
                                     final store = widget.playback!;
                                     final id = store.latest;
-                                    if (!store.continueWatching || id == null) {
+                                    if (!store.continueWatching ||
+                                        id == null ||
+                                        id == _dismissed) {
                                       return const SizedBox.shrink();
                                     }
                                     final video = VideoIndex(filtered)[id];
@@ -531,19 +650,32 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                     final time =
                                         '${position.inMinutes}:${(position.inSeconds % 60).toString().padLeft(2, "0")}';
                                     return Material(
-                                      type: MaterialType.transparency,
+                                      color: const Color(0xff1c1c20),
+                                      borderRadius: BorderRadius.circular(14),
                                       child: ListTile(
-                                        contentPadding: EdgeInsets.zero,
+                                        dense: true,
+                                        contentPadding: const EdgeInsets.only(
+                                          left: 12,
+                                          right: 4,
+                                        ),
                                         leading: const Icon(
                                           Icons.play_circle_outline,
                                         ),
                                         title: const Text('Continue watching'),
                                         subtitle: Text(
-                                          video.title ?? 'Local Video',
+                                          '${video.title ?? "Local Video"} · $time',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                         ),
-                                        trailing: Text(time),
+                                        trailing: IconButton(
+                                          tooltip: 'Dismiss',
+                                          icon: const Icon(
+                                            Icons.close,
+                                            size: 20,
+                                          ),
+                                          onPressed: () =>
+                                              setState(() => _dismissed = id),
+                                        ),
                                         onTap: () => _openVideoFromIndex(
                                           filtered,
                                           filtered.indexOf(video),
@@ -552,101 +684,7 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                     );
                                   },
                                 ),
-                              const SizedBox(height: 12),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: TextField(
-                                      controller: _searchController,
-                                      onChanged: _onSearchChanged,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 14,
-                                      ),
-                                      decoration: InputDecoration(
-                                        hintText: 'Search videos by name...',
-                                        hintStyle: const TextStyle(
-                                          color: Colors.white38,
-                                          fontSize: 14,
-                                        ),
-                                        prefixIcon: const Icon(
-                                          Icons.search_rounded,
-                                          color: Colors.white54,
-                                          size: 20,
-                                        ),
-                                        suffixIcon: _searchQuery.isNotEmpty
-                                            ? IconButton(
-                                                icon: const Icon(
-                                                  Icons.clear_rounded,
-                                                  color: Colors.white54,
-                                                  size: 18,
-                                                ),
-                                                onPressed: () {
-                                                  _searchController.clear();
-                                                  _onSearchChanged('');
-                                                },
-                                              )
-                                            : null,
-                                        filled: true,
-                                        fillColor: Colors.grey.shade900,
-                                        isDense: true,
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                              horizontal: 12,
-                                              vertical: 10,
-                                            ),
-                                        border: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            12,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Colors.white12,
-                                          ),
-                                        ),
-                                        enabledBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            12,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Colors.white12,
-                                          ),
-                                        ),
-                                        focusedBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            12,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Color(0xFFFF2C55),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  IconButton(
-                                    tooltip: 'Filter by date',
-                                    onPressed: _openDateFilterSheet,
-                                    style: IconButton.styleFrom(
-                                      backgroundColor: _dateRange != null
-                                          ? const Color(0xFFFF2C55)
-                                          : Colors.grey.shade900,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(12),
-                                        side: BorderSide(
-                                          color: _dateRange != null
-                                              ? const Color(0xFFFF2C55)
-                                              : Colors.white12,
-                                        ),
-                                      ),
-                                    ),
-                                    icon: const Icon(
-                                      Icons.date_range_rounded,
-                                      color: Colors.white,
-                                      size: 20,
-                                    ),
-                                  ),
-                                ],
-                              ),
+
                               if (_dateLabel != null) ...[
                                 const SizedBox(height: 8),
                                 InputChip(
@@ -702,7 +740,12 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                                 const SizedBox(height: 12),
                                 Text(
                                   hasActiveFilter
-                                      ? 'No matching videos'
+                                      ? 'No matching ${noun}s'
+                                      : mode != MediaMode.videos &&
+                                            photos?.loading == true
+                                      ? 'Loading photos…'
+                                      : mode != MediaMode.videos
+                                      ? 'No ${noun}s to show. Check photo sources and folders.'
                                       : widget.playback?.hidden.isNotEmpty ==
                                             true
                                       ? 'No videos to show. Check hidden folders in Settings.'
@@ -746,14 +789,16 @@ class _HomePageState extends State<HomePage> with VideoSelection {
                             final asset = filtered[index];
                             return VideoGridTile(
                               asset: asset,
-                              isLiked: widget.likesStore.isLiked(asset.id),
-                              selected: selected(asset.id),
+                              isLiked: widget.likesStore.isLiked(
+                                asset.mediaKey,
+                              ),
+                              selected: selected(asset.mediaKey),
                               onTap: selecting
-                                  ? () => toggleSelection(asset.id)
+                                  ? () => toggleSelection(asset.mediaKey)
                                   : () => _openVideoFromIndex(filtered, index),
                               onLongPress: () {
                                 _searchDebounce?.cancel();
-                                startSelection(asset.id);
+                                startSelection(asset.mediaKey);
                               },
                             );
                           }, childCount: filtered.length),

@@ -6,12 +6,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../pages/video_feed_page.dart';
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
+import '../services/media.dart';
 import '../services/playback_store.dart';
 import '../services/sort_store.dart';
 import '../services/video_index.dart';
+import '../widgets/media_controls.dart';
 import '../widgets/sort_order_sheet.dart';
 import '../widgets/video_grid_tile.dart';
 import '../widgets/video_selection.dart';
+
+enum AlbumKind { likedVideos, likedPhotos, history, collection }
 
 /// Displays videos inside either the built-in "Liked" album or a custom
 /// collection, with sorting support.
@@ -21,8 +25,8 @@ class AlbumVideosPage extends StatefulWidget {
     this.playback,
     this.batch,
     required this.title,
-    required this.isLikedAlbum,
-    this.isHistory = false,
+    this.kind = AlbumKind.collection,
+    this.photos,
     required this.allVideos,
     required this.likesStore,
     required this.collectionsStore,
@@ -37,8 +41,11 @@ class AlbumVideosPage extends StatefulWidget {
   });
 
   final String title;
-  final bool isLikedAlbum;
-  final bool isHistory;
+  final PhotoSettings? photos;
+  final AlbumKind kind;
+  bool get isLikedAlbum =>
+      kind == AlbumKind.likedPhotos || kind == AlbumKind.likedVideos;
+  bool get isHistory => kind == AlbumKind.history;
   final List<AssetEntity> allVideos;
   final PlaybackStore? playback;
   final BatchActions? batch;
@@ -62,8 +69,27 @@ class AlbumVideosPage extends StatefulWidget {
 }
 
 class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
+  MediaMode _chosen = MediaMode.all;
+  bool _modeChanged = false;
+  bool get _mixed =>
+      widget.kind == AlbumKind.collection && widget.photos?.enabled == true;
+  MediaMode get _mode => _mixed
+      ? _chosen
+      : widget.kind == AlbumKind.likedPhotos
+      ? MediaMode.photos
+      : MediaMode.videos;
+  String get _modeKey => 'album_mode_${widget.title}';
+  Future<void> _chooseMode(MediaMode mode) async {
+    _modeChanged = true;
+    setState(() => _chosen = mode);
+    await _recomputeVideos();
+    final prefs = await SharedPreferences.getInstance();
+    if (mounted) await prefs.setString(_modeKey, _chosen.name);
+  }
+
   late VideoSortOrder _sortOrder;
   final _feedVideos = ValueNotifier<List<AssetEntity>>(const []);
+  final _grid = ScrollController();
   List<String>? _watchOrder;
   List<AssetEntity> _sortedVideos = const <AssetEntity>[];
 
@@ -99,6 +125,19 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
   @override
   void didUpdateWidget(covariant AlbumVideosPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.kind == AlbumKind.likedPhotos &&
+        widget.photos?.enabled == false) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final route = ModalRoute.of(context);
+        if (route != null && route.isActive) {
+          final nav = Navigator.of(context);
+          nav.popUntil((r) => r == route);
+          nav.pop();
+        }
+      });
+      return;
+    }
     if (oldWidget.allVideos != widget.allVideos) {
       // Keep the open feed in album order while refreshing renamed assets.
       if (_feedVideos.value.isNotEmpty) {
@@ -107,7 +146,8 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
           final catalog = VideoIndex(widget.allVideos);
           _feedVideos.value = [
             for (final video in _feedVideos.value)
-              if (catalog[video.id] case final AssetEntity updated) updated,
+              if (catalog[video.mediaKey] case final AssetEntity updated)
+                updated,
           ];
         });
       }
@@ -124,16 +164,25 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
       widget.collectionsStore.removeListener(_recomputeVideos);
     }
     widget.likesStore.removeListener(_likesChanged);
+    _grid.dispose();
     _feedVideos.dispose();
     super.dispose();
   }
 
-  String get _sortKey =>
-      widget.isLikedAlbum ? 'liked_sort' : 'album_sort_${widget.title}';
+  String get _sortKey => widget.kind == AlbumKind.likedPhotos
+      ? 'liked_photo_sort'
+      : widget.isLikedAlbum
+      ? 'liked_sort'
+      : 'album_sort_${widget.title}';
   bool _userSorted = false;
 
   Future<void> _loadOrder() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    if (_mixed && !_modeChanged) {
+      _chosen = MediaMode.read(prefs.getString(_modeKey), MediaMode.all);
+      _recomputeVideos();
+    }
     final saved = prefs.getString(_sortKey);
     if (!mounted || _userSorted || saved == null) return;
     final order = VideoSortOrder.fromStorageValue(saved);
@@ -151,7 +200,10 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
     }
   }
 
-  Future<void> _recomputeVideos({bool reordered = false}) async {
+  Future<void> _recomputeVideos({
+    bool reordered = false,
+    String? currentId,
+  }) async {
     final request = ++_request;
     final active = widget.activeTabListenable;
     if (active != null && active.value != widget.tabIndex) {
@@ -172,31 +224,36 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                     : widget.collectionsStore.videoIdsFor(widget.title),
               )
               .toList();
+    raw.removeWhere((a) => !_mode.accepts(a));
     final List<AssetEntity> sorted;
     if (_sortOrder == VideoSortOrder.history) {
       sorted = raw;
-    } else if (_sortOrder == VideoSortOrder.random &&
-        !reordered &&
-        _sortedVideos.isNotEmpty) {
-      final byId = {for (final video in raw) video.id: video};
-      sorted = [
-        for (final old in _sortedVideos)
-          if (byId.remove(old.id) case final AssetEntity video) video,
-        ...(byId.values.toList()..shuffle()),
-      ];
+    } else if (_sortOrder == VideoSortOrder.random) {
+      sorted = reordered
+          ? freshShuffle(raw, _sortedVideos, currentId: currentId)
+          : keepShuffle(_sortedVideos, raw);
     } else {
       sorted = await widget.sortVideos(raw, _sortOrder);
     }
     if (!mounted || request != _request) return;
     setState(() => _sortedVideos = sorted);
     // Keep watch order stable while swiping through history.
-    if (reordered && _feedVideos.value.isNotEmpty) _feedVideos.value = sorted;
+    if (_feedVideos.value.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && request == _request && _feedVideos.value.isNotEmpty) {
+          _feedVideos.value = sorted;
+        }
+      });
+    }
   }
 
-  Future<void> _selectOrder(VideoSortOrder order) async {
+  Future<void> _selectOrder(VideoSortOrder order, [String? currentId]) async {
     _userSorted = true;
     setState(() => _sortOrder = order);
-    await _recomputeVideos(reordered: true);
+    await _recomputeVideos(reordered: true, currentId: currentId);
+    if (mounted && _grid.hasClients) {
+      _grid.jumpTo(0);
+    }
     if (!widget.isHistory && mounted) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_sortKey, _sortOrder.storageValue);
@@ -209,7 +266,7 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
       _sortOrder,
       includeHistory: widget.isHistory,
     );
-    if (mounted && selected != null && selected != _sortOrder) {
+    if (mounted && selected != null) {
       await _selectOrder(selected);
     }
   }
@@ -226,6 +283,8 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
           builder: (routeContext, routeVideos, _) {
             Widget buildFeed(bool isActive) {
               return VideoFeedPage(
+                photos: widget.photos,
+                mode: _mode,
                 playback: widget.playback,
                 videos: routeVideos,
                 likesStore: widget.likesStore,
@@ -245,7 +304,7 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                         final ok = await widget.onDeleteVideo!(deletedAsset);
                         if (ok && routeContext.mounted) {
                           _feedVideos.value = _feedVideos.value
-                              .where((v) => v.id != deletedAsset.id)
+                              .where((v) => v.mediaKey != deletedAsset.mediaKey)
                               .toList(growable: false);
                           if (_feedVideos.value.isEmpty) {
                             Navigator.of(routeContext).pop();
@@ -307,19 +366,32 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
               ),
             )
           : AppBar(
+              bottom: _mixed
+                  ? PreferredSize(
+                      preferredSize: const Size.fromHeight(48),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: MediaControls(
+                            mode: _mode,
+                            select: _chooseMode,
+                          ),
+                        ),
+                      ),
+                    )
+                  : null,
               backgroundColor: Colors.black,
               foregroundColor: Colors.white,
               title: Text(
-                widget.title,
+                widget.kind == AlbumKind.collection &&
+                        CollectionsStore.reserved(widget.title)
+                    ? '${widget.title} (collection)'
+                    : widget.title,
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
               actions: [
-                if (widget.isHistory)
-                  IconButton(
-                    tooltip: 'Sort history',
-                    icon: const Icon(Icons.sort),
-                    onPressed: _openSortSheet,
-                  ),
+                FilterButton(onPressed: _openSortSheet),
                 if (widget.isHistory)
                   IconButton(
                     tooltip: 'Clear history',
@@ -348,29 +420,6 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                         await widget.playback!.clearHistory();
                       }
                     },
-                  )
-                else
-                  Padding(
-                    padding: const EdgeInsets.only(right: 12),
-                    child: ActionChip(
-                      avatar: Icon(
-                        _sortOrder == VideoSortOrder.random
-                            ? Icons.shuffle_rounded
-                            : Icons.sort_rounded,
-                        size: 18,
-                        color: Colors.white,
-                      ),
-                      label: Text(
-                        _sortOrder.label,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      backgroundColor: Colors.grey.shade900,
-                      side: const BorderSide(color: Colors.white24),
-                      onPressed: _openSortSheet,
-                    ),
                   ),
               ],
             ),
@@ -395,8 +444,8 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                       widget.isHistory
                           ? 'No watch history yet'
                           : widget.isLikedAlbum
-                          ? 'No liked videos yet'
-                          : 'No videos in "${widget.title}" yet',
+                          ? 'No liked ${_mode.noun}s yet'
+                          : 'No ${_mode.noun}s in "${widget.title}" yet',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                         color: Colors.white,
@@ -409,8 +458,8 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                       widget.isHistory
                           ? 'Videos you play will appear here.'
                           : widget.isLikedAlbum
-                          ? 'Tap the heart or double-tap any video in the feed to save it here.'
-                          : 'Tap Save on any video in the feed to add it to this collection.',
+                          ? 'Tap the heart or double-tap any item in the feed to save it here.'
+                          : 'Tap Save on any item in the feed to add it to this collection.',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                         color: Colors.white54,
@@ -422,6 +471,7 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
               ),
             )
           : GridView.builder(
+              controller: _grid,
               padding: const EdgeInsets.all(2),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
@@ -434,12 +484,12 @@ class _AlbumVideosPageState extends State<AlbumVideosPage> with VideoSelection {
                 final asset = _sortedVideos[index];
                 return VideoGridTile(
                   asset: asset,
-                  isLiked: widget.likesStore.isLiked(asset.id),
-                  selected: selected(asset.id),
+                  isLiked: widget.likesStore.isLiked(asset.mediaKey),
+                  selected: selected(asset.mediaKey),
                   onTap: selecting
-                      ? () => toggleSelection(asset.id)
+                      ? () => toggleSelection(asset.mediaKey)
                       : () => _openVideoAt(index),
-                  onLongPress: () => startSelection(asset.id),
+                  onLongPress: () => startSelection(asset.mediaKey),
                 );
               },
             ),

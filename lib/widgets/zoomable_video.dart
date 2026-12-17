@@ -91,6 +91,7 @@ class _ZoomableVideoState extends State<ZoomableVideo> {
     }
   }
 
+  bool _settling = false;
   double _scale = 1;
   double _startScale = 1;
   Offset _offset = Offset.zero;
@@ -125,6 +126,7 @@ class _ZoomableVideoState extends State<ZoomableVideo> {
                           recognizer
                             ..zoomed = _scale > 1
                             ..onStart = (details) {
+                              _settling = false;
                               _startScale = _scale;
                               _anchor =
                                   (details.localFocalPoint - center - _offset) /
@@ -159,6 +161,7 @@ class _ZoomableVideoState extends State<ZoomableVideo> {
                                 widget.onZoomChanged?.call(scale > 1);
                               }
                               setState(() {
+                                _settling = scale == 1 && _scale > 1;
                                 _scale = scale;
                                 _offset = Offset(
                                   offset.dx.clamp(-dx, dx),
@@ -170,9 +173,16 @@ class _ZoomableVideoState extends State<ZoomableVideo> {
                       ),
                 },
                 child: ClipRect(
-                  child: Transform.translate(
-                    offset: _offset,
-                    child: Transform.scale(scale: _scale, child: widget.child),
+                  child: AnimatedContainer(
+                    duration: _settling
+                        ? const Duration(milliseconds: 160)
+                        : Duration.zero,
+                    curve: Curves.easeOut,
+                    transformAlignment: Alignment.center,
+                    transform: Matrix4.identity()
+                      ..translateByDouble(_offset.dx, _offset.dy, 0, 1)
+                      ..scaleByDouble(_scale, _scale, 1, 1),
+                    child: widget.child,
                   ),
                 ),
               ),
@@ -185,6 +195,7 @@ class _ZoomableVideoState extends State<ZoomableVideo> {
                   label: Text('Reset zoom · ${_scale.toStringAsFixed(1)}×'),
                   onPressed: () => setState(() {
                     widget.onZoomChanged?.call(false);
+                    _settling = true;
                     _scale = 1;
                     _offset = Offset.zero;
                   }),

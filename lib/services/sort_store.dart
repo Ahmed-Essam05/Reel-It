@@ -4,10 +4,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// Available sort orders for the video feed.
 enum VideoSortOrder {
   history('history', 'Watch order', 'Most recently watched first'),
-  date('date', 'Date', 'Newest videos first'),
+  date('date', 'Newest to oldest', ''),
+  oldest('oldest', 'Oldest to newest', ''),
   name('name', 'Name', 'Alphabetical (A–Z)'),
   size('size', 'Size', 'Largest files first'),
-  random('random', 'Random', 'New random order every app restart');
+  random('random', 'Random', 'Shuffle the current list');
 
   const VideoSortOrder(this.storageValue, this.label, this.description);
 

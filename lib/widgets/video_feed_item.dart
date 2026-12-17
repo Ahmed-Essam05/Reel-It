@@ -5,9 +5,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
+import '../services/media.dart';
 import '../services/playback_store.dart';
 import '../services/thumbnail_cache.dart';
 import '../services/video_library_service.dart';
+import 'photo_view.dart';
 import 'zoomable_video.dart';
 
 /// Full-screen TikTok-style player tile for a single local video.
@@ -24,6 +26,10 @@ class VideoFeedItem extends StatefulWidget {
     required this.onToggleFullscreen,
     required this.onToggleLike,
     required this.onDoubleTapLike,
+    this.current = true,
+    this.blur = true,
+    this.onPhotoReady,
+    this.onQuickActions,
     this.edgeSeek = true,
     this.onBoost,
     this.seekSeconds = 10,
@@ -32,10 +38,10 @@ class VideoFeedItem extends StatefulWidget {
     this.onRetry,
     this.onSave,
     this.onShare,
-    this.onInfo,
-    this.onDelete,
   });
 
+  final bool current, blur;
+  final VoidCallback? onPhotoReady, onQuickActions;
   final AssetEntity asset;
   final VideoPlayerController? controller;
   final bool isLiked;
@@ -54,8 +60,6 @@ class VideoFeedItem extends StatefulWidget {
   final VoidCallback? onRetry;
   final VoidCallback? onSave;
   final VoidCallback? onShare;
-  final VoidCallback? onInfo;
-  final VoidCallback? onDelete;
 
   @override
   State<VideoFeedItem> createState() => _VideoFeedItemState();
@@ -74,7 +78,9 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
 
   bool _showHeartBurst = false;
   void _handleDoubleTap() {
-    if (widget.edgeSeek && (_tapX < .25 || _tapX > .75)) {
+    if (!widget.asset.isPhoto &&
+        widget.edgeSeek &&
+        (_tapX < .25 || _tapX > .75)) {
       final player = widget.controller;
       if (player == null || !player.value.isInitialized) return;
       final direction = _tapX < .25 ? -1 : 1;
@@ -108,6 +114,8 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
         : ThumbnailCache.shared.peek(widget.asset, 320);
     final title = widget.asset.title?.isNotEmpty == true
         ? widget.asset.title!
+        : widget.asset.isPhoto
+        ? 'Local Photo'
         : 'Local Video';
 
     return Stack(
@@ -116,44 +124,62 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: widget.onTogglePlayPause,
+            onTap: widget.asset.isPhoto
+                ? widget.onToggleFullscreen
+                : widget.onTogglePlayPause,
             onDoubleTapDown: (details) {
               _tapX = details.localPosition.dx / context.size!.width;
             },
             onDoubleTap: _handleDoubleTap,
-            onLongPressStart: (_) => widget.onBoost?.call(true),
+            onLongPressStart: (_) => widget.asset.isPhoto
+                ? widget.onQuickActions?.call()
+                : widget.onBoost?.call(true),
             onLongPressEnd: (_) => widget.onBoost?.call(false),
             onLongPressCancel: () => widget.onBoost?.call(false),
             child: Stack(
               fit: StackFit.expand,
               children: [
                 Container(color: Colors.black),
-                if (thumbnail != null)
+                if (!widget.asset.isPhoto && thumbnail != null)
                   Image.memory(thumbnail, fit: BoxFit.contain),
-                ZoomableVideo(
-                  onTwoFingerTap: widget.onToggleFullscreen,
-                  onZoomChanged: widget.onZoomChanged,
-                  hideOverlays: widget.hideOverlays,
-                  canZoom: initialized,
-                  aspectRatio: initialized ? controller.value.aspectRatio : 1,
-                  child: Center(
-                    child: initialized
-                        ? AspectRatio(
-                            aspectRatio: controller.value.aspectRatio > 0
-                                ? controller.value.aspectRatio
-                                : 9 / 16,
-                            child: VideoPlayer(controller),
-                          )
-                        : widget.onRetry != null
-                        ? TextButton(
-                            onPressed: widget.onRetry,
-                            child: const Text('Video unavailable. Retry'),
-                          )
-                        : const CircularProgressIndicator(
-                            color: Colors.white54,
-                          ),
+                if (widget.asset.isPhoto)
+                  PhotoView(
+                    key: ValueKey((
+                      widget.asset.mediaKey,
+                      widget.asset.modifiedDateSecond,
+                    )),
+                    asset: widget.asset,
+                    current: widget.current,
+                    blur: widget.blur,
+                    hidden: widget.hideOverlays,
+                    onReady: widget.onPhotoReady,
+                    onZoom: widget.onZoomChanged,
+                  )
+                else
+                  ZoomableVideo(
+                    onTwoFingerTap: widget.onToggleFullscreen,
+                    onZoomChanged: widget.onZoomChanged,
+                    hideOverlays: widget.hideOverlays,
+                    canZoom: initialized,
+                    aspectRatio: initialized ? controller.value.aspectRatio : 1,
+                    child: Center(
+                      child: initialized
+                          ? AspectRatio(
+                              aspectRatio: controller.value.aspectRatio > 0
+                                  ? controller.value.aspectRatio
+                                  : 9 / 16,
+                              child: VideoPlayer(controller),
+                            )
+                          : widget.onRetry != null
+                          ? TextButton(
+                              onPressed: widget.onRetry,
+                              child: const Text('Video unavailable. Retry'),
+                            )
+                          : const CircularProgressIndicator(
+                              color: Colors.white54,
+                            ),
+                    ),
                   ),
-                ),
               ],
             ),
           ),
@@ -242,7 +268,7 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
               ),
             ),
           ),
-        if (_showHeartBurst && !widget.hideOverlays)
+        if (_showHeartBurst && (widget.asset.isPhoto || !widget.hideOverlays))
           const IgnorePointer(
             child: Center(
               child: Icon(Icons.favorite, size: 96, color: Color(0xFFFF2C55)),
@@ -293,22 +319,13 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
                       onTap: widget.onShare!,
                     ),
                   ],
-                  if (widget.onInfo != null) ...[
+                  if (widget.onQuickActions != null) ...[
                     const SizedBox(height: 12),
                     _ActionButton(
-                      icon: Icons.info_outline_rounded,
+                      icon: Icons.more_horiz_rounded,
                       color: Colors.white,
-                      label: 'Info',
-                      onTap: widget.onInfo!,
-                    ),
-                  ],
-                  if (widget.onDelete != null) ...[
-                    const SizedBox(height: 12),
-                    _ActionButton(
-                      icon: Icons.delete_outline_rounded,
-                      color: Colors.white,
-                      label: 'Delete',
-                      onTap: widget.onDelete!,
+                      label: 'More',
+                      onTap: widget.onQuickActions!,
                     ),
                   ],
                 ],
@@ -379,27 +396,16 @@ class _ActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            icon,
-            size: 28,
-            color: color,
-            shadows: const [Shadow(color: Colors.black54, blurRadius: 8)],
-          ),
-          const SizedBox(height: 3),
-          Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              shadows: [Shadow(color: Colors.black54, blurRadius: 6)],
-            ),
-          ),
+    return IconButton(
+      tooltip: label,
+      onPressed: onTap,
+      style: IconButton.styleFrom(minimumSize: const Size.square(48)),
+      icon: Icon(
+        icon,
+        size: 29,
+        color: color,
+        shadows: const [
+          Shadow(color: Colors.black87, offset: Offset(0, 2), blurRadius: 6),
         ],
       ),
     );
@@ -428,7 +434,7 @@ class _VideoScrubberBarState extends State<_VideoScrubberBar> {
   @override
   void didUpdateWidget(covariant _VideoScrubberBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.asset.id != widget.asset.id) {
+    if (oldWidget.asset.mediaKey != widget.asset.mediaKey) {
       _closeSession();
       _isScrubbing = false;
       _previewFrameBytes = null;
@@ -469,7 +475,7 @@ class _VideoScrubberBarState extends State<_VideoScrubberBar> {
       final session = _session;
       if (session == null) break;
       final bytes = await VideoLibraryService.getVideoFrame(
-        widget.asset.id,
+        widget.asset.mediaKey,
         nextMs,
         session,
       );

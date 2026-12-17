@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../services/collections_store.dart';
+import '../services/media.dart';
 import 'save_collection_sheet.dart';
 import 'video_info_sheet.dart';
 
@@ -72,7 +73,7 @@ mixin VideoSelection<T extends StatefulWidget> on State<T> {
     Future<void> Function(Set<String>)? onRemove,
     bool liked = false,
   }) {
-    _selected.retainAll(videos.map((v) => v.id));
+    _selected.retainAll(videos.map((v) => v.mediaKey));
     final count = _selected.length;
     if (count == 0) {
       // A rename can take the last selection out of the current search.
@@ -109,7 +110,9 @@ mixin VideoSelection<T extends StatefulWidget> on State<T> {
                     ? null
                     : () => showVideoInfoSheet(
                         context,
-                        videos.firstWhere((v) => v.id == _selected.single),
+                        videos.firstWhere(
+                          (v) => v.mediaKey == _selected.single,
+                        ),
                         onRenameVideo: onRename,
                       ),
               ),
@@ -122,7 +125,7 @@ mixin VideoSelection<T extends StatefulWidget> on State<T> {
                         _entry?.remove();
                       } else {
                         setState(
-                          () => _selected.addAll(videos.map((v) => v.id)),
+                          () => _selected.addAll(videos.map((v) => v.mediaKey)),
                         );
                       }
                     },
@@ -155,7 +158,7 @@ mixin VideoSelection<T extends StatefulWidget> on State<T> {
                               builder: (context) => AlertDialog(
                                 title: Text('$removeLabel?'),
                                 content: Text(
-                                  'The ${ids.length == 1 ? 'selected video stays' : '${ids.length} selected videos stay'} on your phone and in other collections.',
+                                  'The ${ids.length == 1 ? 'selected item stays' : '${ids.length} selected items stay'} on your phone and in other collections.',
                                 ),
                                 actions: [
                                   TextButton(
@@ -220,10 +223,10 @@ mixin VideoSelection<T extends StatefulWidget> on State<T> {
                               context: context,
                               builder: (context) => AlertDialog(
                                 title: Text(
-                                  'Delete ${ids.length} ${ids.length == 1 ? "video" : "videos"}?',
+                                  'Delete ${(videos.any((a) => a.isPhoto) ? MediaMode.all : MediaMode.videos).count(ids.length)}?',
                                 ),
                                 content: const Text(
-                                  'Permanently delete the selected videos from this device and remove them from all collections? This cannot be undone.',
+                                  'Permanently delete the selected items from this device and remove them from all collections? This cannot be undone.',
                                 ),
                                 actions: [
                                   TextButton(

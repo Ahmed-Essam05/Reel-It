@@ -6,28 +6,43 @@ import 'sort_store.dart';
 
 typedef VideoRow = Map<String, Object?>;
 
-AssetEntity catalogAsset(VideoRow row) => AssetEntity(
-  id: row['id'] as String,
-  typeInt: 2,
-  title: row['title'] as String?,
-  createDateSecond: row['created'] as int,
-  modifiedDateSecond: row['modified'] as int,
-  duration: row['duration'] as int,
-  width: row['width'] as int,
-  height: row['height'] as int,
-  relativePath: row['folder'] as String?,
-  mimeType: row['mime'] as String?,
-);
+final _bytes = Expando<int>();
+Future<int> mediaSize(AssetEntity asset) =>
+    _bytes[asset] == null ? asset.fileSize : Future.value(_bytes[asset]!);
+
+AssetEntity catalogAsset(VideoRow row, {bool photo = false}) {
+  final asset = AssetEntity(
+    id: row['id'] as String,
+    typeInt: (photo ? AssetType.image : AssetType.video).index,
+    orientation: row["orientation"] as int? ?? 0,
+    title: row['title'] as String?,
+    createDateSecond: row['created'] as int,
+    modifiedDateSecond: row['modified'] as int,
+    duration: row['duration'] as int,
+    width: row['width'] as int,
+    height: row['height'] as int,
+    relativePath: row['folder'] as String?,
+    mimeType: row['mime'] as String?,
+  );
+  _bytes[asset] = row['bytes'] as int?;
+  return asset;
+}
 
 class CatalogSource {
+  CatalogSource({this.photo = false, this.valid});
+  final bool photo;
+  final bool Function()? valid;
+  bool get active => valid?.call() ?? true;
+  String get table => photo ? 'photos' : 'videos';
+  String get revisions => photo ? 'photo_snapshot' : 'snapshot';
   static const channel = MethodChannel(
     'com.example.tiktok_video_gallery/media_actions',
   );
 
-  static Future<bool> hasChanges(Database db) async {
+  static Future<bool> hasChanges(Database db, {bool photo = false}) async {
     final revision = await channel.invokeMethod<String>('catalogRevision');
-    if (revision == null) return false;
-    final rows = await db.query('snapshot');
+    if (revision == null) return true;
+    final rows = await db.query(photo ? 'photo_snapshot' : 'snapshot');
     return rows.isEmpty || rows.single['revision'] != revision;
   }
 
@@ -45,55 +60,63 @@ class CatalogSource {
       yield* _native(order);
       return;
     }
-    final snapshot = await db.query('snapshot');
+    final snapshot = await db.query(revisions);
     final previous = snapshot.isEmpty
         ? null
         : snapshot.single['revision'] as String;
+    if (!active) return;
     if (previous != revision) {
       final since = _deltaStart(previous, revision);
       if (since == null) {
         // Publish the first screen before paying for SQLite writes. An interrupted
         // refresh has no revision and will be rebuilt on the next launch.
         await db.transaction((txn) async {
-          await txn.delete('snapshot');
-          await txn.delete('videos');
+          await txn.delete(revisions);
+          await txn.delete(table);
         });
         await for (final rows in _native(order)) {
           yield rows;
+          if (!active) return;
           final batch = db.batch();
           _upsert(batch, rows);
           await batch.commit(noResult: true);
         }
-        await db.insert('snapshot', {'revision': revision});
+        if (!active) return;
+        await db.insert(revisions, {'revision': revision});
         return;
       }
       final changes = <VideoRow>[];
       await for (final rows in _native(order, since: since)) {
         changes.addAll(rows);
       }
-      final ids = await channel.invokeListMethod<String>('videoIds');
+      if (!active) return;
+      final ids = await channel.invokeListMethod<String>(
+        photo ? 'photoIds' : 'videoIds',
+      );
       if (ids == null) throw PlatformException(code: 'missing_video_ids');
       final current = ids.toSet();
       final batch = db.batch();
-      for (final row in await db.query('videos', columns: ['id'])) {
+      for (final row in await db.query(table, columns: ['id'])) {
         if (!current.contains(row['id'])) {
-          batch.delete('videos', where: 'id = ?', whereArgs: [row['id']]);
+          batch.delete(table, where: 'id = ?', whereArgs: [row['id']]);
         }
       }
       _upsert(batch, changes.where((row) => current.contains(row['id'])));
-      batch.update('snapshot', {'revision': revision});
+      if (!active) return;
+      batch.update(revisions, {'revision': revision});
       await batch.commit(noResult: true);
     }
     final sort = switch (order) {
+      VideoSortOrder.oldest => 'created ASC, title COLLATE NOCASE',
       VideoSortOrder.size => 'bytes DESC, created DESC',
       VideoSortOrder.name => 'title COLLATE NOCASE, created DESC',
       _ => 'created DESC, title COLLATE NOCASE',
     };
     var offset = 0;
-    while (true) {
+    while (active) {
       final count = offset == 0 ? 60 : 512;
       final rows = await db.query(
-        'videos',
+        table,
         orderBy: sort,
         limit: count,
         offset: offset,
@@ -122,18 +145,24 @@ class CatalogSource {
 
   void _upsert(Batch batch, Iterable<VideoRow> rows) {
     for (final row in rows) {
-      batch.insert('videos', row, conflictAlgorithm: ConflictAlgorithm.replace);
+      batch.insert(table, row, conflictAlgorithm: ConflictAlgorithm.replace);
     }
   }
 
   Stream<List<VideoRow>> _native(VideoSortOrder order, {int? since}) async* {
     String? first = order.name;
     try {
-      while (true) {
+      while (active) {
         final limit = first == null ? 512 : 60;
         final rows = first != null && since != null
-            ? await channel.invokeListMethod<Object?>('catalogDelta', since)
-            : await channel.invokeListMethod<Object?>('catalogPage', first);
+            ? await channel.invokeListMethod<Object?>(
+                photo ? 'photoCatalogDelta' : 'catalogDelta',
+                since,
+              )
+            : await channel.invokeListMethod<Object?>(
+                photo ? 'photoCatalogPage' : 'catalogPage',
+                first,
+              );
         if (rows == null) throw PlatformException(code: 'invalid_cursor');
         if (rows.isNotEmpty) {
           yield [for (final row in rows) Map<String, Object?>.from(row as Map)];
@@ -142,7 +171,9 @@ class CatalogSource {
         first = null;
       }
     } finally {
-      await channel.invokeMethod<void>('closeCatalog');
+      await channel.invokeMethod<void>(
+        photo ? 'photoCloseCatalog' : 'closeCatalog',
+      );
     }
   }
 }

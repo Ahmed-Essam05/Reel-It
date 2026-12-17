@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../services/collections_store.dart';
+import '../services/media.dart';
 
 /// Opens a bottom sheet to save [asset] into an existing collection or create
 /// a new one. Excludes the built-in "Liked" album.
@@ -59,7 +60,7 @@ Future<void> showSaveToCollectionSheet(
                       ),
                     ),
                     subtitle: const Text(
-                      'Create a new album and save this video there',
+                      'Create a new album and save this item there',
                       style: TextStyle(color: Colors.white54, fontSize: 12),
                     ),
                     onTap: () async {
@@ -67,7 +68,7 @@ Future<void> showSaveToCollectionSheet(
                         context: sheetContext,
                         builder: (_) => _NewCollectionDialog(
                           collectionsStore: collectionsStore,
-                          videoIds: [asset.id],
+                          videoIds: [asset.mediaKey],
                         ),
                       );
                       if (created != null && sheetContext.mounted) {
@@ -85,7 +86,7 @@ Future<void> showSaveToCollectionSheet(
                         builder: (tileContext) {
                           final isSaved = collectionsStore.isVideoInCollection(
                             name,
-                            asset.id,
+                            asset.mediaKey,
                           );
                           final count = collectionsStore.visibleCount(name);
                           return ListTile(
@@ -101,14 +102,16 @@ Future<void> showSaveToCollectionSheet(
                                   : Colors.white70,
                             ),
                             title: Text(
-                              name,
+                              CollectionsStore.reserved(name)
+                                  ? "$name (collection)"
+                                  : name,
                               style: const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
                             subtitle: Text(
-                              '$count ${count == 1 ? 'video' : 'videos'}',
+                              MediaMode.all.count(count),
                               style: const TextStyle(
                                 color: Colors.white54,
                                 fontSize: 12,
@@ -123,7 +126,7 @@ Future<void> showSaveToCollectionSheet(
                                   : Colors.white54,
                             ),
                             onTap: () => collectionsStore
-                                .toggleVideoInCollection(name, asset.id),
+                                .toggleVideoInCollection(name, asset.mediaKey),
                           );
                         },
                       ),
@@ -167,7 +170,9 @@ Future<String?> addSelectionToCollection(
           for (final name in store.collectionNames)
             ListTile(
               leading: const Icon(Icons.bookmark_outline),
-              title: Text(name),
+              title: Text(
+                CollectionsStore.reserved(name) ? "$name (collection)" : name,
+              ),
               onTap: () async {
                 await store.addVideosToCollection(name, ids);
                 if (context.mounted) Navigator.pop(context, name);
@@ -208,8 +213,8 @@ class _NewCollectionDialogState extends State<_NewCollectionDialog> {
     final name = _controller.text.trim();
     if (!CollectionsStore.isValidCollectionName(name)) {
       setState(() {
-        _errorText = name.toLowerCase() == 'liked'
-            ? '"Liked" is reserved for liked videos'
+        _errorText = CollectionsStore.reserved(name)
+            ? 'This name is reserved for likes'
             : 'Enter a collection name';
       });
       return;

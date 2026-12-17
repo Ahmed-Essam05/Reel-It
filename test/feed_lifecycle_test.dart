@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tiktok_video_gallery/pages/video_feed_page.dart';
 import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/media.dart';
 import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/widgets/video_feed_item.dart';
@@ -78,6 +79,153 @@ class _Players extends VideoPlayerPlatform {
 }
 
 void main() {
+  testWidgets(
+    'photo video photo shares fullscreen, pauses the outgoing player and isolates likes',
+    (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final players = _Players();
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      SharedPreferences.setMockInitialValues({
+        'include_photos': true,
+        'slideshow': true,
+      });
+      final settings = PhotoSettings();
+      await settings.load();
+      final likes = LikesStore();
+      final visibility = <bool>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        CatalogSource.channel,
+        (call) async => null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      AssetEntity photo(String id) => AssetEntity(
+        id: id,
+        typeInt: 1,
+        title: '$id.jpg',
+        width: 5000,
+        height: 3000,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: [photo('41'), _Video('41', 'clip'), photo('42')],
+              photos: settings,
+              mode: MediaMode.all,
+              likesStore: likes,
+              onOverlaysVisibilityChanged: visibility.add,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      VideoFeedItem tile(String key) =>
+          tester.widget<VideoFeedItem>(find.byKey(ValueKey(key)));
+      expect(players.created, isEmpty);
+      expect(find.text('Photo unavailable. Retry'), findsOneWidget);
+      tile('p:41').onPhotoReady!();
+      await tester.pump();
+      players.ready(0);
+      await tester.pump();
+      await tester.tapAt(const Offset(150, 240));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(visibility, [true]);
+      await tester.pump(const Duration(seconds: 6));
+      expect(tile('p:41').hideOverlays, isTrue);
+      await tester.fling(find.byType(PageView), const Offset(0, -480), 1200);
+      await tester.pumpAndSettle();
+      final clip = tile('41');
+      expect(clip.hideOverlays, isTrue);
+      expect(clip.controller!.value.isPlaying, isTrue);
+      await tester.fling(find.byType(PageView), const Offset(0, -480), 1200);
+      await tester.pumpAndSettle();
+      expect(clip.controller!.value.isPlaying, isFalse);
+      expect(players.created, hasLength(1));
+      expect(tile('p:42').hideOverlays, isTrue);
+      await tester.tapAt(const Offset(85, 250));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tapAt(const Offset(85, 250));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(likes.likedIds, {'p:42'});
+      expect(visibility, [true]);
+      await tester.tapAt(const Offset(150, 240));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(visibility, [true, false]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'photo-only slideshow waits for ready, pauses under touch and zoom and stops at end',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'include_photos': true,
+        'slideshow': true,
+        'slide_seconds': 2,
+      });
+      final settings = PhotoSettings();
+      await settings.load();
+      final screen = <bool>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        if (call.method == 'setKeepScreenOn') {
+          screen.add(call.arguments as bool);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VideoFeedPage(
+              videos: [
+                for (final i in [1, 2])
+                  AssetEntity(id: '$i', typeInt: 1, width: 100, height: 200),
+              ],
+              mode: MediaMode.photos,
+              photos: settings,
+              likesStore: LikesStore(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 4));
+      final first = tester.widget<VideoFeedItem>(
+        find.byKey(const ValueKey('p:1')),
+      );
+      expect(screen, isEmpty);
+      first.onPhotoReady!();
+      await tester.pump();
+      expect(screen.last, isTrue);
+      first.onZoomChanged!(true);
+      await tester.pump(const Duration(seconds: 3));
+      expect(screen.last, isFalse);
+      first.onZoomChanged!(false);
+      final touch = await tester.startGesture(const Offset(70, 320));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(screen.last, isFalse);
+      await touch.up();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byKey(const ValueKey('p:1')), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      final last = tester.widget<VideoFeedItem>(
+        find.byKey(const ValueKey('p:2')),
+      );
+      last.onPhotoReady!();
+      await tester.pump(const Duration(seconds: 4));
+      expect(screen.last, isFalse);
+      expect(last.hideOverlays, isTrue);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
   group('player recovery', () {
     late _Players players;
     late _MemoryPlayback store;
@@ -121,7 +269,10 @@ void main() {
             await tester.tap(item);
             await tester.pump(const Duration(milliseconds: 400));
           }
+          await tester.tap(find.byTooltip('More'));
+          await tester.pumpAndSettle();
           await tester.tap(find.text('Delete'));
+
           await tester.pumpAndSettle();
           await tester.tap(find.text('Delete').last);
           await tester.pumpAndSettle();
@@ -226,7 +377,7 @@ void main() {
           await tester.pump();
           expect(controller.value.isPlaying, playing);
           expect(controller.value.playbackSpeed, entry.key);
-          expect(find.text(speedLabel(entry.key)), findsOneWidget);
+          expect(find.byTooltip('More'), findsOneWidget);
           if (playing) expect(players.rates.last, entry.key);
         }
       }
@@ -731,7 +882,7 @@ void main() {
       await tester.pump(const Duration(seconds: 7));
       expect(tester.widget<VideoFeedItem>(first).hideOverlays, isTrue);
       expect(find.byTooltip('Mute').hitTestable(), findsNothing);
-      expect(find.text('Info').hitTestable(), findsNothing);
+      expect(find.byTooltip('More').hitTestable(), findsNothing);
       expect(player.value.isPlaying, isTrue);
       expect(likes.count, 0);
       expect(players.seeks, isEmpty);

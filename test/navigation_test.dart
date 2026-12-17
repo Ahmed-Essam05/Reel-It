@@ -142,16 +142,21 @@ void main() {
       await tap(home);
       expect(find.byTooltip('Close selection'), findsNothing);
       await tap(saved);
-      expect(find.text('Liked'), findsOneWidget);
+      expect(find.text('Liked Videos'), findsOneWidget);
       await tap(home);
       await tap(find.byTooltip('Settings'));
+      await tap(find.text('Library & Privacy'));
       final toggle = find.text('Apply to likes and collections');
-      await tester.ensureVisible(toggle);
+      await tester.scrollUntilVisible(
+        toggle,
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       await tester.pumpAndSettle();
       await tap(toggle);
       await tap(saved);
       expect(find.text('2 videos'), findsNWidgets(2));
-      await tap(find.text('Liked'));
+      await tap(find.text('Liked Videos'));
       expect(tiles, findsNWidgets(2));
       await tester.longPress(tiles.first);
       await tester.pumpAndSettle();
@@ -160,17 +165,24 @@ void main() {
       expect(tiles, findsOneWidget);
       await tap(saved);
       expect(find.byTooltip('Close selection'), findsNothing);
-      await tap(find.text('Liked'));
+      await tap(find.text('Liked Videos'));
       await tap(tiles.first);
-      await tap(find.byTooltip('Sort: Date'));
+      await tap(find.byTooltip('More'));
+      await tap(find.text('Sort'));
       await tap(find.text('Name'));
-      expect(find.byTooltip('Sort: Name'), findsOneWidget);
+      expect(
+        tester.widget<VideoFeedPage>(find.byType(VideoFeedPage)).sortOrder?.name,
+        'name',
+      );
       await tap(home);
       await tap(saved);
       expect(find.text('Trips'), findsOneWidget);
-      await tap(find.text('Liked'));
+      await tap(find.text('Liked Videos'));
+      await tap(find.byTooltip('Filter & Sort'));
       expect(find.text('Name'), findsOneWidget);
+      await tap(find.text('Name'));
       await tap(home);
+      await tap(find.byTooltip('Search'));
       await tester.enterText(find.byType(TextField), 'test2');
       await tester.pump(const Duration(milliseconds: 250));
       expect(tiles, findsNothing);
@@ -187,19 +199,30 @@ void main() {
       expect(tester.getTopLeft(tiles.first), scrolled);
       await tester.drag(tiles.first, const Offset(0, 180));
       await tester.pumpAndSettle();
+      await tap(saved);
       await tap(find.text('Watch history'));
       expect(find.text('No watch history yet'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
+      await tap(home);
       await tap(find.byTooltip('Settings'));
+      await tap(find.text('Library & Privacy'));
+      await tester.scrollUntilVisible(
+        find.text('Hidden folders'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       await tap(find.text('Hidden folders'));
       await tap(toggle);
       await tap(find.text('DCIM/Camera'));
       await tap(find.text('Apply'));
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       expect(tiles, findsNWidgets(2));
       expect(find.text('Continue watching'), findsOneWidget);
+      await tap(saved);
       await tap(find.text('Watch history'));
       expect(tiles, findsOneWidget);
       await tap(saved);

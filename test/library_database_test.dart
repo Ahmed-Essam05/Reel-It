@@ -220,4 +220,80 @@ void main() {
       expect(restored.latest, isNull);
     },
   );
+
+  test('v2 preserves rows, pins and collisions across two v3 opens', () async {
+    await db.execute(
+      "INSERT INTO albums (name,pinned) VALUES ('Liked Photos',1)",
+    );
+    await db.execute("INSERT INTO history VALUES ('2',1234)");
+    await db.execute('DROP TABLE photos');
+    await db.execute('DROP TABLE photo_snapshot');
+    await db.setVersion(2);
+    await db.close();
+    db = await open();
+    final likes = LikesStore(), albums = CollectionsStore();
+    await likes.load(database: db);
+    await albums.load(database: db);
+    expect(albums.collectionNames, ['Liked Photos', 'Trips', 'Empty']);
+    expect(albums.isPinned('Liked Photos'), isTrue);
+    expect(albums.videoIdsFor('Trips'), ['2', '1']);
+    expect(await albums.createCollection('LIKED VIDEOS'), isNull);
+    await albums.addVideosToCollection('Liked Photos', ['2', 'p:2']);
+    await likes.like('p:2');
+    await likes.remove('2');
+    await db.close();
+    db = await open();
+    await likes.load(database: db);
+    await albums.load(database: db);
+    expect(likes.likedIds, {'1', 'p:2'});
+    expect(albums.videoIdsFor('Liked Photos'), ['2', 'p:2']);
+    final playback = PlaybackStore();
+    await playback.load(db);
+    expect(playback.position('2').inMilliseconds, 1234);
+    await playback.forget({'p:2'});
+    expect(await db.query('history'), hasLength(1));
+    expect(await db.getVersion(), 3);
+  });
+
+  test(
+    'photo delta and cached video snapshot never prune each other',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var generation = 1;
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(CatalogSource.channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'catalogRevision') {
+          return 'primary:version:$generation';
+        }
+        if (call.method == 'photoIds') return <String>[];
+        if (call.method == 'photoCatalogDelta') return [];
+        if (call.method.endsWith('Page')) {
+          return [
+            {'id': '7', 'created': 1, 'title': 'seven'},
+          ];
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+      );
+      Future<int> scan(bool photo) =>
+          CatalogSource(photo: photo)
+              .pages(VideoSortOrder.date, database: db)
+              .expand((v) => v)
+              .length;
+      expect(await scan(false), 1);
+      expect(await scan(true), 1);
+      calls.clear();
+      expect(await scan(true), 1);
+      expect(calls, ['catalogRevision']);
+      generation++;
+      expect(await scan(true), 0);
+      expect(await db.query('videos'), hasLength(1));
+      expect(calls, contains('photoIds'));
+      expect(calls, isNot(contains('videoIds')));
+    },
+  );
 }

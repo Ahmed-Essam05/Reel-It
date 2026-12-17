@@ -1,5 +1,7 @@
 import 'package:photo_manager/photo_manager.dart';
 
+import 'media.dart';
+
 // Assets are replaced on rename. Weak keys let old metadata be collected.
 final _names = Expando<String>();
 String normalizedTitle(AssetEntity asset) =>
@@ -15,7 +17,7 @@ class VideoIndex {
   VideoIndex._(this._videos);
   final List<AssetEntity> _videos;
   late final _positions = {
-    for (var i = 0; i < _videos.length; i++) _videos[i].id: i,
+    for (var i = 0; i < _videos.length; i++) _videos[i].mediaKey: i,
   };
 
   AssetEntity? operator [](String id) {

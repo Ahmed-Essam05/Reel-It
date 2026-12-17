@@ -4,6 +4,7 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../services/collections_store.dart';
 import '../services/likes_store.dart';
+import '../services/media.dart';
 import '../services/playback_store.dart';
 import '../services/sort_store.dart';
 import '../services/thumbnail_cache.dart';
@@ -16,7 +17,9 @@ import 'album_videos_page.dart';
 class SavedLibraryPage extends StatelessWidget {
   const SavedLibraryPage({
     super.key,
+    this.onHistory,
     this.playback,
+    this.photos,
     this.batch,
     required this.allVideos,
     this.catalog,
@@ -34,6 +37,7 @@ class SavedLibraryPage extends StatelessWidget {
   final List<AssetEntity> allVideos;
   final ValueListenable<List<AssetEntity>>? catalog;
   final PlaybackStore? playback;
+  final PhotoSettings? photos;
   final BatchActions? batch;
   final LikesStore likesStore;
   final CollectionsStore collectionsStore;
@@ -49,6 +53,47 @@ class SavedLibraryPage extends StatelessWidget {
   final Future<bool> Function(AssetEntity asset, String newName)? onRenameVideo;
   final Future<bool> Function(AssetEntity asset)? onDeleteVideo;
 
+  final VoidCallback? onHistory;
+  Future<void> _collectionMenu(BuildContext context, String name) async {
+    final pinned = collectionsStore.isPinned(name);
+    final remove = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(
+              title: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            ListTile(
+              leading: Icon(pinned ? Icons.push_pin : Icons.push_pin_outlined),
+              title: Text(pinned ? 'Unpin collection' : 'Pin collection'),
+              onTap: () => Navigator.pop(context, false),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('Delete collection'),
+              textColor: Theme.of(context).colorScheme.error,
+              onTap: () => Navigator.pop(context, true),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!context.mounted || remove == null) return;
+    if (remove) {
+      await _confirmDeleteCollection(context, name);
+    } else {
+      await collectionsStore.togglePin(name);
+    }
+  }
+
   Future<void> _confirmDeleteCollection(
     BuildContext context,
     String collectionName,
@@ -62,7 +107,7 @@ class SavedLibraryPage extends StatelessWidget {
           style: TextStyle(color: Colors.white),
         ),
         content: Text(
-          'Remove the "$collectionName" collection? Your videos on the phone will not be deleted.',
+          'Remove the "$collectionName" collection? Your files on the phone will not be deleted.',
           style: const TextStyle(color: Colors.white70),
         ),
         actions: [
@@ -88,13 +133,14 @@ class SavedLibraryPage extends StatelessWidget {
   void _openAlbum(
     BuildContext context, {
     required String title,
-    required bool isLikedAlbum,
+    required AlbumKind kind,
   }) {
     AlbumVideosPage album(List<AssetEntity> videos) => AlbumVideosPage(
       title: title,
       playback: playback,
       batch: batch,
-      isLikedAlbum: isLikedAlbum,
+      kind: kind,
+      photos: photos,
       allVideos: videos,
       likesStore: likesStore,
       collectionsStore: collectionsStore,
@@ -135,7 +181,11 @@ class SavedLibraryPage extends StatelessWidget {
       listenable: Listenable.merge([likesStore, collectionsStore]),
       builder: (context, _) {
         final videoById = VideoIndex(allVideos);
-        final liked = videoById.likedSummary(likesStore.likedIds);
+        final enabled = photos?.enabled == true;
+        final builtIns = enabled ? 2 : 1;
+        final ids = likesStore.likedIds;
+        final liked = videoById.likedSummary(ids.where((id) => !photoKey(id)));
+        final likedPhotos = videoById.likedSummary(ids.where(photoKey));
         final collectionNames = collectionsStore.collectionNames;
 
         return SafeArea(
@@ -146,25 +196,25 @@ class SavedLibraryPage extends StatelessWidget {
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
                   child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
                     children: [
-                      const Text(
-                        'Saved',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 22,
-                          fontWeight: FontWeight.w700,
+                      const Expanded(
+                        child: Text(
+                          'Saved',
+                          style: TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      Text(
-                        '${collectionNames.length} ${collectionNames.length == 1 ? 'collection' : 'collections'}',
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 13,
+                      if (onHistory != null)
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: onHistory,
+                          icon: const Icon(Icons.history),
+                          label: const Text('Watch history'),
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -179,22 +229,26 @@ class SavedLibraryPage extends StatelessWidget {
                     childAspectRatio: 0.85,
                   ),
                   delegate: SliverChildBuilderDelegate((context, index) {
-                    if (index == 0) {
+                    if (index < builtIns) {
+                      final photo = index == 1;
+                      final summary = photo ? likedPhotos : liked;
+                      final title = photo ? 'Liked Photos' : 'Liked Videos';
+                      final kind = photo
+                          ? AlbumKind.likedPhotos
+                          : AlbumKind.likedVideos;
                       return _AlbumCard(
-                        title: 'Liked',
-                        videoCount: liked.count,
-                        coverAsset: liked.cover,
+                        key: ValueKey(kind),
+                        title: title,
+                        mode: photo ? MediaMode.photos : MediaMode.videos,
+                        videoCount: summary.count,
+                        coverAsset: summary.cover,
                         fallbackIcon: Icons.favorite_rounded,
                         fallbackColor: const Color(0xFFFF2C55),
-                        onTap: () => _openAlbum(
-                          context,
-                          title: 'Liked',
-                          isLikedAlbum: true,
-                        ),
+                        onTap: () =>
+                            _openAlbum(context, title: title, kind: kind),
                       );
                     }
-
-                    final name = collectionNames[index - 1];
+                    final name = collectionNames[index - builtIns];
                     final ids = collectionsStore.videoIdsFor(name);
                     final matchingVideos = ids
                         .map((id) => videoById[id])
@@ -203,21 +257,25 @@ class SavedLibraryPage extends StatelessWidget {
 
                     return _AlbumCard(
                       key: ValueKey(name),
-                      title: name,
+                      mode: enabled ? MediaMode.all : MediaMode.videos,
+                      title: CollectionsStore.reserved(name)
+                          ? '$name (collection)'
+                          : name,
                       pinned: collectionsStore.isPinned(name),
-                      onPin: () => collectionsStore.togglePin(name),
                       videoCount: matchingVideos.length,
                       coverAsset: matchingVideos.isNotEmpty
                           ? matchingVideos.first
                           : null,
                       fallbackIcon: Icons.bookmark_rounded,
                       fallbackColor: const Color(0xFFFFC107),
-                      onTap: () =>
-                          _openAlbum(context, title: name, isLikedAlbum: false),
-                      onLongPress: () =>
-                          _confirmDeleteCollection(context, name),
+                      onTap: () => _openAlbum(
+                        context,
+                        title: name,
+                        kind: AlbumKind.collection,
+                      ),
+                      onLongPress: () => _collectionMenu(context, name),
                     );
-                  }, childCount: 1 + collectionNames.length),
+                  }, childCount: builtIns + collectionNames.length),
                 ),
               ),
             ],
@@ -233,24 +291,24 @@ class _AlbumCard extends StatefulWidget {
     super.key,
     required this.title,
     required this.videoCount,
+    required this.mode,
     required this.coverAsset,
     required this.fallbackIcon,
     required this.fallbackColor,
     required this.onTap,
     this.onLongPress,
     this.pinned = false,
-    this.onPin,
   });
 
   final String title;
   final int videoCount;
+  final MediaMode mode;
   final AssetEntity? coverAsset;
   final IconData fallbackIcon;
   final Color fallbackColor;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final bool pinned;
-  final VoidCallback? onPin;
 
   @override
   State<_AlbumCard> createState() => _AlbumCardState();
@@ -268,7 +326,7 @@ class _AlbumCardState extends State<_AlbumCard> {
   @override
   void didUpdateWidget(covariant _AlbumCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.coverAsset?.id != widget.coverAsset?.id ||
+    if (oldWidget.coverAsset?.mediaKey != widget.coverAsset?.mediaKey ||
         oldWidget.coverAsset?.modifiedDateSecond !=
             widget.coverAsset?.modifiedDateSecond) {
       _loadThumb();
@@ -310,7 +368,7 @@ class _AlbumCardState extends State<_AlbumCard> {
                           ),
                         )
                       : FutureBuilder<Uint8List?>(
-                          key: ValueKey(widget.coverAsset?.id),
+                          key: ValueKey(widget.coverAsset?.mediaKey),
                           future: _thumbFuture,
                           builder: (context, snapshot) {
                             final bytes = snapshot.data;
@@ -328,25 +386,18 @@ class _AlbumCardState extends State<_AlbumCard> {
                             return Image.memory(bytes, fit: BoxFit.cover);
                           },
                         ),
-                  if (widget.onPin != null)
-                    Positioned(
-                      top: 4,
-                      right: 4,
-                      child: IconButton(
-                        tooltip: widget.pinned
-                            ? 'Unpin collection'
-                            : 'Pin collection',
-                        onPressed: widget.onPin,
-                        style: IconButton.styleFrom(
-                          backgroundColor: Colors.black54,
-                        ),
-                        icon: Icon(
-                          widget.pinned
-                              ? Icons.push_pin
-                              : Icons.push_pin_outlined,
-                          color: widget.pinned
-                              ? const Color(0xFFFFC107)
-                              : Colors.white,
+                  if (widget.pinned)
+                    const Positioned(
+                      top: 8,
+                      right: 8,
+                      child: CircleAvatar(
+                        radius: 15,
+                        backgroundColor: Colors.black54,
+                        child: Icon(
+                          Icons.push_pin,
+                          size: 16,
+                          color: Colors.white,
+                          semanticLabel: 'Pinned',
                         ),
                       ),
                     ),
@@ -370,7 +421,7 @@ class _AlbumCardState extends State<_AlbumCard> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${widget.videoCount} ${widget.videoCount == 1 ? 'video' : 'videos'}',
+                    widget.mode.count(widget.videoCount),
                     style: const TextStyle(color: Colors.white54, fontSize: 12),
                   ),
                 ],

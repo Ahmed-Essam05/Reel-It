@@ -2,6 +2,19 @@ import 'package:intl/intl.dart' show Bidi;
 import 'package:material_ui/material_ui.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import '../services/catalog_source.dart';
+import '../services/media.dart';
+import '../services/video_library_service.dart';
+
+Future<String?> askFileName(BuildContext context, AssetEntity asset) =>
+    showDialog<String>(
+      context: context,
+      builder: (_) => _RenameVideoDialog(
+        initialName: asset.title ?? '',
+        photo: asset.isPhoto,
+      ),
+    );
+
 /// Displays all metadata for [asset] (name, date, source, length, size, resolution),
 /// with an optional Rename action.
 Future<void> showVideoInfoSheet(
@@ -10,14 +23,21 @@ Future<void> showVideoInfoSheet(
   Future<bool> Function(AssetEntity asset, String newName)? onRenameVideo,
 }) {
   final messenger = ScaffoldMessenger.maybeOf(context);
-  final title = asset.title?.isNotEmpty == true ? asset.title! : 'Local Video';
+  final photo = asset.isPhoto;
+  final title = asset.title?.isNotEmpty == true
+      ? asset.title!
+      : photo
+      ? 'Local Photo'
+      : 'Local Video';
   final source = asset.relativePath?.isNotEmpty == true
       ? asset.relativePath!
+      : photo
+      ? 'Device Photos'
       : 'Device Videos';
   final date = _formatDate(asset.createDateTime);
-  final length = _formatDuration(asset.videoDuration);
+  final length = photo ? null : _formatDuration(asset.videoDuration);
   final resolution = asset.width > 0 && asset.height > 0
-      ? '${asset.width} × ${asset.height}'
+      ? '${asset.orientatedWidth} × ${asset.orientatedHeight}'
       : 'Unknown';
 
   return showModalBottomSheet<void>(
@@ -37,10 +57,10 @@ Future<void> showVideoInfoSheet(
             children: [
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'Video Info',
-                      style: TextStyle(
+                      photo ? 'Photo Info' : 'Video Info',
+                      style: const TextStyle(
                         color: Colors.white,
                         fontSize: 18,
                         fontWeight: FontWeight.w700,
@@ -50,11 +70,9 @@ Future<void> showVideoInfoSheet(
                   if (onRenameVideo != null)
                     TextButton.icon(
                       onPressed: () async {
-                        final renamedTo = await showDialog<String>(
-                          context: sheetContext,
-                          builder: (_) => _RenameVideoDialog(
-                            initialName: title,
-                          ),
+                        final renamedTo = await askFileName(
+                          sheetContext,
+                          asset,
                         );
                         if (renamedTo == null || !sheetContext.mounted) return;
                         final ok = await onRenameVideo(asset, renamedTo);
@@ -62,14 +80,12 @@ Future<void> showVideoInfoSheet(
                         if (ok) {
                           Navigator.of(sheetContext).pop();
                           messenger?.showSnackBar(
-                            SnackBar(
-                              content: Text('Renamed to "$renamedTo".'),
-                            ),
+                            SnackBar(content: Text('Renamed to "$renamedTo".')),
                           );
                         } else {
                           messenger?.showSnackBar(
                             const SnackBar(
-                              content: Text('Could not rename video.'),
+                              content: Text('Could not rename file.'),
                             ),
                           );
                         }
@@ -94,16 +110,40 @@ Future<void> showVideoInfoSheet(
                 label: 'Source',
                 value: source,
               ),
-              _InfoRow(
-                icon: Icons.timer_outlined,
-                label: 'Length',
-                value: length,
-              ),
+              if (photo) ...[
+                _InfoRow(
+                  icon: Icons.image_outlined,
+                  label: 'Format',
+                  value: asset.mimeType ?? title.split('.').last.toUpperCase(),
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.wallpaper),
+                  label: const Text('Set as wallpaper'),
+                  onPressed: () async {
+                    final opened = await VideoLibraryService.wallpaper(asset);
+                    if (!opened && sheetContext.mounted) {
+                      messenger?.showSnackBar(
+                        const SnackBar(
+                          content: Text('Wallpaper preview unavailable.'),
+                        ),
+                      );
+                    }
+                  },
+                ),
+              ],
+              if (length != null)
+                _InfoRow(
+                  icon: Icons.timer_outlined,
+                  label: 'Length',
+                  value: length,
+                ),
               FutureBuilder<int>(
-                future: asset.fileSize,
+                future: mediaSize(asset),
                 builder: (context, snapshot) {
                   final sizeText = snapshot.hasData
                       ? _formatBytes(snapshot.data!)
+                      : snapshot.hasError
+                      ? 'Unknown'
                       : 'Loading...';
                   return _InfoRow(
                     icon: Icons.storage_rounded,
@@ -134,9 +174,9 @@ Future<bool> confirmDeleteVideo(BuildContext context, AssetEntity asset) async {
     context: context,
     builder: (dialogContext) => AlertDialog(
       backgroundColor: Colors.grey.shade900,
-      title: const Text(
-        'Delete Video?',
-        style: TextStyle(color: Colors.white),
+      title: Text(
+        asset.isPhoto ? 'Delete Photo?' : 'Delete Video?',
+        style: const TextStyle(color: Colors.white),
       ),
       content: Text(
         'This will permanently delete "$videoName" from your phone. This cannot be undone.',
@@ -149,9 +189,7 @@ Future<bool> confirmDeleteVideo(BuildContext context, AssetEntity asset) async {
         ),
         TextButton(
           onPressed: () => Navigator.of(dialogContext).pop(true),
-          style: TextButton.styleFrom(
-            foregroundColor: const Color(0xFFFF2C55),
-          ),
+          style: TextButton.styleFrom(foregroundColor: const Color(0xFFFF2C55)),
           child: const Text('Delete'),
         ),
       ],
@@ -234,7 +272,8 @@ class _InfoRow extends StatelessWidget {
 }
 
 class _RenameVideoDialog extends StatefulWidget {
-  const _RenameVideoDialog({required this.initialName});
+  const _RenameVideoDialog({required this.initialName, required this.photo});
+  final bool photo;
 
   final String initialName;
 
@@ -266,7 +305,7 @@ class _RenameVideoDialogState extends State<_RenameVideoDialog> {
   void _submit() {
     final trimmed = _controller.text.trim();
     if (trimmed.isEmpty) {
-      setState(() => _errorText = 'Enter a video name');
+      setState(() => _errorText = 'Enter a file name');
       return;
     }
     Navigator.of(context).pop(trimmed);
@@ -276,9 +315,9 @@ class _RenameVideoDialogState extends State<_RenameVideoDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       backgroundColor: Colors.grey.shade900,
-      title: const Text(
-        'Rename Video',
-        style: TextStyle(color: Colors.white),
+      title: Text(
+        widget.photo ? 'Rename Photo' : 'Rename Video',
+        style: const TextStyle(color: Colors.white),
       ),
       content: TextField(
         controller: _controller,
@@ -291,7 +330,7 @@ class _RenameVideoDialogState extends State<_RenameVideoDialog> {
         textInputAction: TextInputAction.done,
         style: const TextStyle(color: Colors.white),
         decoration: InputDecoration(
-          hintText: 'Video name',
+          hintText: widget.photo ? 'Photo name' : 'Video name',
           hintStyle: const TextStyle(color: Colors.white38),
           errorText: _errorText,
         ),
@@ -304,9 +343,7 @@ class _RenameVideoDialogState extends State<_RenameVideoDialog> {
         ),
         TextButton(
           onPressed: _submit,
-          style: TextButton.styleFrom(
-            foregroundColor: const Color(0xFFFF2C55),
-          ),
+          style: TextButton.styleFrom(foregroundColor: const Color(0xFFFF2C55)),
           child: const Text('Save'),
         ),
       ],
