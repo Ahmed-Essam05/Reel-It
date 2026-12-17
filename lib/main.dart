@@ -16,6 +16,7 @@ import 'pages/video_feed_page.dart';
 import 'services/catalog_source.dart';
 import 'services/collections_store.dart';
 import 'services/library_database.dart';
+import 'services/comments_store.dart';
 import 'services/likes_store.dart';
 import 'services/media.dart';
 import 'services/playback_store.dart';
@@ -108,6 +109,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   final _catalog = ValueNotifier<List<AssetEntity>>(const []);
 
   Database? _database;
+  CommentsStore? _comments;
   bool _fullAccess = false;
   Future<void>? _initialLibraryLoad;
   int _sortRequest = 0;
@@ -140,6 +142,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _photoEpoch++;
     _photos.dispose();
     _home.dispose();
+    _comments?.dispose();
     _database?.close();
     _playback.dispose();
     _likesStore.dispose();
@@ -162,12 +165,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         return;
       }
       _database = db;
+      _comments ??= CommentsStore(db);
       await Future.wait([
         _likesStore.load(database: db),
         _collectionsStore.load(database: db),
         _sortStore.load(),
         _feedSort.load(),
         _playback.load(db),
+        _comments!.load(),
         _photos.load(),
       ]);
     } catch (error) {
@@ -796,43 +801,69 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         child: Scaffold(
           backgroundColor: Colors.black,
           extendBody: true,
-          body: IndexedStack(
-            index: _tabIndex,
-            children: [
-              Navigator(
-                key: _homeNavKey,
-                onGenerateRoute: (_) => MaterialPageRoute<void>(
-                  builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
-                    valueListenable: _home,
-                    builder: (_, videos, _) => HomePage(
-                      photos: _photos,
-                      mode: _photos.home.mode,
-                      retryPhotos: () => _checkPhotos(request: true),
-                      sortVideos: _libraryService.sortVideos,
-                      playback: _playback,
-                      batch: _batch,
+          body: CommentsScope(
+            notifier: _comments!,
+            child: IndexedStack(
+              index: _tabIndex,
+              children: [
+                Navigator(
+                  key: _homeNavKey,
+                  onGenerateRoute: (_) => MaterialPageRoute<void>(
+                    builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
+                      valueListenable: _home,
+                      builder: (_, videos, _) => HomePage(
+                        photos: _photos,
+                        mode: _photos.home.mode,
+                        retryPhotos: () => _checkPhotos(request: true),
+                        sortVideos: _libraryService.sortVideos,
+                        playback: _playback,
+                        batch: _batch,
 
-                      onSettings: () => _homeNavKey.currentState!.push(
-                        MaterialPageRoute<void>(
-                          builder: (_) => SettingsPage(
-                            store: _playback,
-                            catalog: _catalog,
-                            photos: _photos,
-                            togglePhotos: (value) => value
-                                ? _checkPhotos(request: true)
-                                : _dropPhotos(),
-                            reselect: () => _checkPhotos(reselect: true),
+                        onSettings: () => _homeNavKey.currentState!.push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => SettingsPage(
+                              store: _playback,
+                              catalog: _catalog,
+                              photos: _photos,
+                              togglePhotos: (value) => value
+                                  ? _checkPhotos(request: true)
+                                  : _dropPhotos(),
+                              reselect: () => _checkPhotos(reselect: true),
+                            ),
                           ),
                         ),
+                        loadingMore: !_catalogComplete,
+                        videos: videos,
+                        likesStore: _likesStore,
+                        collectionsStore: _collectionsStore,
+                        sortOrder: _sortStore.sortOrder,
+                        onSelectSortOrder: _selectSortOrder,
+                        activeTabListenable: _tabIndexNotifier,
+                        tabIndex: 0,
+                        onOverlaysVisibilityChanged:
+                            _handleOverlaysVisibilityChanged,
+                        onShareVideo: _libraryService.shareVideo,
+                        onRenameVideo: _renameVideo,
+                        onDeleteVideo: _deleteVideo,
                       ),
-                      loadingMore: !_catalogComplete,
+                    ),
+                  ),
+                ),
+                TickerMode(
+                  enabled: _tabIndex == 1,
+                  child: ValueListenableBuilder(
+                    valueListenable: _feed,
+                    builder: (_, videos, _) => VideoFeedPage(
+                      photos: _photos,
+                      mode: _photos.feed.mode,
+                      retryPhotos: () => _checkPhotos(request: true),
+                      playback: _playback,
                       videos: videos,
                       likesStore: _likesStore,
                       collectionsStore: _collectionsStore,
-                      sortOrder: _sortStore.sortOrder,
-                      onSelectSortOrder: _selectSortOrder,
-                      activeTabListenable: _tabIndexNotifier,
-                      tabIndex: 0,
+                      isActive: _tabIndex == 1,
+                      sortOrder: _feedSort.sortOrder,
+                      onSelectSortOrder: _selectFeedSort,
                       onOverlaysVisibilityChanged:
                           _handleOverlaysVisibilityChanged,
                       onShareVideo: _libraryService.shareVideo,
@@ -841,59 +872,36 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-              ),
-              TickerMode(
-                enabled: _tabIndex == 1,
-                child: ValueListenableBuilder(
-                  valueListenable: _feed,
-                  builder: (_, videos, _) => VideoFeedPage(
-                    photos: _photos,
-                    mode: _photos.feed.mode,
-                    retryPhotos: () => _checkPhotos(request: true),
-                    playback: _playback,
-                    videos: videos,
-                    likesStore: _likesStore,
-                    collectionsStore: _collectionsStore,
-                    isActive: _tabIndex == 1,
-                    sortOrder: _feedSort.sortOrder,
-                    onSelectSortOrder: _selectFeedSort,
-                    onOverlaysVisibilityChanged:
-                        _handleOverlaysVisibilityChanged,
-                    onShareVideo: _libraryService.shareVideo,
-                    onRenameVideo: _renameVideo,
-                    onDeleteVideo: _deleteVideo,
+                Navigator(
+                  key: _savedNavKey,
+                  onGenerateRoute: (_) => MaterialPageRoute<void>(
+                    builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
+                      valueListenable: _saved,
+                      builder: (_, videos, _) => !_catalogComplete
+                          ? const Center(child: CircularProgressIndicator())
+                          : SavedLibraryPage(
+                              onHistory: _openHistory,
+                              photos: _photos,
+                              allVideos: videos,
+                              playback: _playback,
+                              batch: _batch,
+                              catalog: _saved,
+                              likesStore: _likesStore,
+                              collectionsStore: _collectionsStore,
+                              sortVideos: _libraryService.sortVideos,
+                              activeTabListenable: _tabIndexNotifier,
+                              tabIndex: 2,
+                              onOverlaysVisibilityChanged:
+                                  _handleOverlaysVisibilityChanged,
+                              onShareVideo: _libraryService.shareVideo,
+                              onRenameVideo: _renameVideo,
+                              onDeleteVideo: _deleteVideo,
+                            ),
+                    ),
                   ),
                 ),
-              ),
-              Navigator(
-                key: _savedNavKey,
-                onGenerateRoute: (_) => MaterialPageRoute<void>(
-                  builder: (_) => ValueListenableBuilder<List<AssetEntity>>(
-                    valueListenable: _saved,
-                    builder: (_, videos, _) => !_catalogComplete
-                        ? const Center(child: CircularProgressIndicator())
-                        : SavedLibraryPage(
-                            onHistory: _openHistory,
-                            photos: _photos,
-                            allVideos: videos,
-                            playback: _playback,
-                            batch: _batch,
-                            catalog: _saved,
-                            likesStore: _likesStore,
-                            collectionsStore: _collectionsStore,
-                            sortVideos: _libraryService.sortVideos,
-                            activeTabListenable: _tabIndexNotifier,
-                            tabIndex: 2,
-                            onOverlaysVisibilityChanged:
-                                _handleOverlaysVisibilityChanged,
-                            onShareVideo: _libraryService.shareVideo,
-                            onRenameVideo: _renameVideo,
-                            onDeleteVideo: _deleteVideo,
-                          ),
-                  ),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
           bottomNavigationBar: IgnorePointer(
             ignoring: _hideBottomBar,

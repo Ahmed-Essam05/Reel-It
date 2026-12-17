@@ -6,6 +6,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/collections_store.dart';
+import '../services/comments_store.dart';
+import '../widgets/comments_sheet.dart';
 import '../services/likes_store.dart';
 import '../services/media.dart';
 import '../services/playback_store.dart';
@@ -466,6 +468,23 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     super.dispose();
   }
 
+  ValueNotifier<VideoPlayerController?>? _commentPlayer;
+  String? _commentVideo;
+
+  Future<void> _openComments(CommentsStore store, String id) async {
+    if (_currentId != id || _commentPlayer != null) return;
+    final player = ValueNotifier<VideoPlayerController?>(_controllers[id]);
+    _commentVideo = id;
+    _commentPlayer = player;
+    try {
+      await showComments(context, store, id, player);
+    } finally {
+      _commentPlayer = null;
+      _commentVideo = null;
+      player.dispose();
+    }
+  }
+
   void _watchPlayback(VideoPlayerController? player) {
     if (identical(_visiblePlayer, player)) return;
     _savePosition();
@@ -474,6 +493,14 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     _visibleId = player == null ? null : _currentId;
     _visiblePlayer?.removeListener(_onPlayerChanged);
     _visiblePlayer = player;
+    final preview = _commentPlayer;
+    if (preview != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (identical(_commentPlayer, preview)) {
+          preview.value = _commentVideo == _visibleId ? _visiblePlayer : null;
+        }
+      });
+    }
     player?.addListener(_onPlayerChanged);
     _onPlayerChanged();
   }
@@ -892,6 +919,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
       );
     }
 
+    final comments = CommentsScope.of(context);
     return ListenableBuilder(
       listenable: Listenable.merge([
         widget.likesStore,
@@ -931,6 +959,10 @@ class _VideoFeedPageState extends State<VideoFeedPage>
                         _foreground,
                     blur: widget.photos?.blurred ?? true,
                     onQuickActions: () => _quickActions(asset),
+                    onComments: asset.isPhoto || comments == null
+                        ? null
+                        : () => _openComments(comments, asset.mediaKey),
+                    commentCount: comments?.count(asset.mediaKey) ?? 0,
                     onPhotoReady: () {
                       if (mounted && _currentId == asset.mediaKey) {
                         _ready = _currentId;

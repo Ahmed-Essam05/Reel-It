@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tiktok_video_gallery/pages/video_feed_page.dart';
 import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/comments_store.dart';
 import 'package:tiktok_video_gallery/services/media.dart';
 import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
@@ -78,7 +79,152 @@ class _Players extends VideoPlayerPlatform {
   Widget buildViewWithOptions(VideoViewOptions options) => const SizedBox();
 }
 
+class _Notes extends ChangeNotifier implements CommentsStore {
+  final rows = <int, Map<String, Object?>>{};
+  bool fail = false;
+  @override
+  Future<void> load() async {}
+  @override
+  int count(String video) => rows.length;
+  @override
+  Future<List<VideoComment>> thread(String video) async =>
+      rows.values.map(VideoComment.fromRow).toList();
+  @override
+  Future<int> save(String video, String text, {int? id, int? position}) async {
+    if (fail) throw StateError('Write failed');
+    expect(video, '41');
+    final key = id ?? rows.length + 1;
+    rows[key] = {
+      'id': key,
+      'body': text,
+      'created': DateTime.now().millisecondsSinceEpoch,
+      'position': position,
+      'pinned': 0,
+      'edited': id,
+    };
+    notifyListeners();
+    return key;
+  }
+
+  @override
+  Future<void> pin(String video, int id, bool pinned) async {
+    rows[id]!['pinned'] = pinned ? 1 : 0;
+  }
+
+  @override
+  Future<void> delete(String video, int id) async {
+    rows.remove(id);
+    notifyListeners();
+  }
+}
+
 void main() {
+  testWidgets(
+    'private notes keep timestamps and playback state across menu actions',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 740));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final previous = VideoPlayerPlatform.instance;
+      final players = _Players();
+      VideoPlayerPlatform.instance = players;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final store = _Notes();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CommentsScope(
+              notifier: store,
+              child: VideoFeedPage(
+                videos: [_Video('41', 'clip')],
+                likesStore: LikesStore(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      players.ready(0);
+      await tester.pumpAndSettle();
+      final controller = tester
+          .widget<VideoFeedItem>(find.byType(VideoFeedItem))
+          .controller!;
+      Future<void> tap(Finder f) async {
+        await tester.tap(f);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> menu(String text, String label) async {
+        await tester.longPress(find.text(text));
+        await tester.pumpAndSettle();
+        await tap(find.text(label));
+      }
+
+      await tap(find.byTooltip('Add the first comment'));
+      expect(controller.value.isPlaying, isTrue);
+      expect(find.text('No comments yet'), findsOneWidget);
+      await tap(find.byTooltip('Close comments'));
+      await tester.tap(find.byType(VideoFeedItem));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(controller.value.isPlaying, isFalse);
+      await controller.seekTo(const Duration(seconds: 34));
+      await tap(find.byTooltip('Add the first comment'));
+      await tap(find.byTooltip('Attach timestamp'));
+      await controller.seekTo(const Duration(seconds: 42));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 900);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.enterText(find.byType(TextField), 'مرحبا 💬');
+      await tester.pump();
+      store.fail = true;
+      await tap(find.byTooltip('Send'));
+      expect(find.text('مرحبا 💬'), findsOneWidget);
+      store.fail = false;
+      await tap(find.textContaining('Retry'));
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+      expect(find.text('1 comment'), findsOneWidget);
+      await tap(find.text('00:34'));
+      expect(players.seeks.last, const Duration(seconds: 34));
+      expect(controller.value.isPlaying, isFalse);
+      String? copied;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = call.arguments['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await menu('مرحبا 💬', 'Copy text');
+      expect(copied, 'مرحبا 💬');
+      await menu('مرحبا 💬', 'Pin');
+      expect(find.text('Pinned'), findsOneWidget);
+      await menu('مرحبا 💬', 'Unpin');
+      await menu('مرحبا 💬', 'Edit');
+      await tap(find.byTooltip('Remove timestamp'));
+      await tester.enterText(find.byType(TextField), 'Edited note');
+      await tester.pump();
+      await tap(find.byTooltip('Save changes'));
+      expect(find.text('00:34'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tap(find.byTooltip('Comments, 1 comment'));
+      await menu('Edited note', 'Delete');
+      await tap(find.text('Cancel'));
+      await menu('Edited note', 'Delete');
+      await tap(find.text('Delete'));
+      expect(find.text('0 comments'), findsOneWidget);
+      await tester.drag(find.text('0 comments'), const Offset(0, 300));
+      await tester.pumpAndSettle();
+      expect(
+        find.byTooltip('Add the first comment').hitTestable(),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets(
     'photo video photo shares fullscreen, pauses the outgoing player and isolates likes',
     (tester) async {

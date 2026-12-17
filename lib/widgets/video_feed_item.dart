@@ -30,6 +30,8 @@ class VideoFeedItem extends StatefulWidget {
     this.blur = true,
     this.onPhotoReady,
     this.onQuickActions,
+    this.onComments,
+    this.commentCount = 0,
     this.edgeSeek = true,
     this.onBoost,
     this.seekSeconds = 10,
@@ -41,6 +43,8 @@ class VideoFeedItem extends StatefulWidget {
   });
 
   final bool current, blur;
+  final VoidCallback? onComments;
+  final int commentCount;
   final VoidCallback? onPhotoReady, onQuickActions;
   final AssetEntity asset;
   final VideoPlayerController? controller;
@@ -297,6 +301,31 @@ class _VideoFeedItemState extends State<VideoFeedItem> {
                     label: widget.isLiked ? 'Liked' : 'Like',
                     onTap: widget.onToggleLike,
                   ),
+                  if (widget.onComments != null) ...[
+                    const SizedBox(height: 12),
+                    _ActionButton(
+                      icon: Icons.chat_bubble_rounded,
+                      color: Colors.white,
+                      label: widget.commentCount == 0
+                          ? 'Add the first comment'
+                          : 'Comments, ${widget.commentCount} ${widget.commentCount == 1 ? "comment" : "comments"}',
+                      onTap: widget.onComments!,
+                    ),
+                    if (widget.commentCount > 0)
+                      ExcludeSemantics(
+                        child: Text(
+                          '${widget.commentCount}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            shadows: [
+                              Shadow(color: Colors.black, blurRadius: 4),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
                   if (widget.onSave != null) ...[
                     const SizedBox(height: 12),
                     _ActionButton(

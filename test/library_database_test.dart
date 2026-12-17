@@ -8,6 +8,7 @@ import 'package:tiktok_video_gallery/services/catalog_source.dart';
 import 'package:tiktok_video_gallery/services/collections_store.dart';
 import 'package:tiktok_video_gallery/services/library_database.dart';
 import 'package:tiktok_video_gallery/services/likes_store.dart';
+import 'package:tiktok_video_gallery/services/comments_store.dart';
 import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 
@@ -32,6 +33,44 @@ void main() {
     await db.close();
     await directory.delete(recursive: true);
   });
+  test(
+    'version 3 upgrade and catalog resets preserve private comments',
+    () async {
+      await db.execute('DROP TABLE comments');
+      await db.execute("INSERT INTO history VALUES ('2',1234)");
+      await db.setVersion(3);
+      await db.close();
+      db = await open();
+      final store = CommentsStore(db);
+      await store.load();
+      final id = await store.save('2', 'First', position: 34000);
+      final second = await store.save('2', 'Second');
+      await store.save('3', 'Other video');
+      await store.pin('2', id, true);
+      await store.save('2', 'مرحبا', id: id, position: 34000);
+      await db.delete('videos');
+      await db.close();
+      db = await open();
+      final restored = CommentsStore(db);
+      await restored.load();
+      expect(restored.count('2'), 2);
+      final notes = await restored.thread('2');
+      expect(notes.first.body, 'مرحبا');
+      expect(notes.first.edited, isTrue);
+      expect(notes.first.position, 34000);
+      expect(notes.first.pinned, isTrue);
+      await restored.pin('2', id, false);
+      expect((await restored.thread('2')).first.id, second);
+      await restored.delete('3', id);
+      expect(restored.count('2'), 2);
+      await restored.delete('2', id);
+      expect(restored.count('2'), 1);
+      expect((await restored.thread('3')).single.body, 'Other video');
+      expect(await db.query('history'), hasLength(1));
+      expect(await db.query('likes'), hasLength(2));
+      expect(await db.query('members'), hasLength(2));
+    },
+  );
   test(
     'legacy import runs once and SQLite preserves membership edits',
     () async {
@@ -228,6 +267,7 @@ void main() {
     await db.execute("INSERT INTO history VALUES ('2',1234)");
     await db.execute('DROP TABLE photos');
     await db.execute('DROP TABLE photo_snapshot');
+    await db.execute('DROP TABLE comments');
     await db.setVersion(2);
     await db.close();
     db = await open();
@@ -252,7 +292,7 @@ void main() {
     expect(playback.position('2').inMilliseconds, 1234);
     await playback.forget({'p:2'});
     expect(await db.query('history'), hasLength(1));
-    expect(await db.getVersion(), 3);
+    expect(await db.getVersion(), 4);
   });
 
   test(

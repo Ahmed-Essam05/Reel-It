@@ -13,10 +13,11 @@ Future<Database> openLibraryDatabase({
   return (factory ?? databaseFactory).openDatabase(
     path,
     options: OpenDatabaseOptions(
-      version: 3,
+      version: 4,
       onUpgrade: (db, old, _) async {
         if (old < 2) await _addPlayback(db);
         if (old < 3) await _addPhotos(db);
+        if (old < 4) await _addComments(db);
       },
       onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: (db, _) async {
@@ -42,6 +43,7 @@ Future<Database> openLibraryDatabase({
         await db.execute('CREATE TABLE snapshot (revision TEXT NOT NULL)');
         await _addPlayback(db);
         await _addPhotos(db);
+        await _addComments(db);
         final batch = db.batch();
         for (final id
             in prefs.getStringList('liked_video_ids') ?? const <String>[]) {
@@ -113,5 +115,17 @@ Future<void> _addPhotos(Database db) async {
   );
   await db.execute(
     'CREATE INDEX photo_name ON photos(title COLLATE NOCASE, created DESC)',
+  );
+}
+
+// The catalog is disposable. Never cascade a catalog refresh into user notes.
+Future<void> _addComments(Database db) async {
+  await db.execute('''CREATE TABLE comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL,
+    edited INTEGER, position INTEGER, pinned INTEGER NOT NULL DEFAULT 0
+  )''');
+  await db.execute(
+    'CREATE INDEX comments_by_video ON comments(video, pinned DESC, created DESC, id DESC)',
   );
 }
