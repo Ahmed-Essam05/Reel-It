@@ -14,6 +14,7 @@ import 'package:tiktok_video_gallery/services/media.dart';
 import 'package:tiktok_video_gallery/services/playback_store.dart';
 import 'package:tiktok_video_gallery/services/sort_store.dart';
 import 'package:tiktok_video_gallery/widgets/video_feed_item.dart';
+import 'package:tiktok_video_gallery/widgets/photo_view.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 class _Video extends AssetEntity {
@@ -80,6 +81,8 @@ class _Players extends VideoPlayerPlatform {
 }
 
 class _Notes extends ChangeNotifier implements CommentsStore {
+  _Notes([this.expectedKey = '41']);
+  final String expectedKey;
   final rows = <int, Map<String, Object?>>{};
   bool fail = false;
   @override
@@ -87,12 +90,12 @@ class _Notes extends ChangeNotifier implements CommentsStore {
   @override
   int count(String video) => rows.length;
   @override
-  Future<List<VideoComment>> thread(String video) async =>
-      rows.values.map(VideoComment.fromRow).toList();
+  Future<List<MediaComment>> thread(String video) async =>
+      rows.values.map(MediaComment.fromRow).toList();
   @override
   Future<int> save(String video, String text, {int? id, int? position}) async {
     if (fail) throw StateError('Write failed');
-    expect(video, '41');
+    expect(video, expectedKey);
     final key = id ?? rows.length + 1;
     rows[key] = {
       'id': key,
@@ -119,6 +122,85 @@ class _Notes extends ChangeNotifier implements CommentsStore {
 }
 
 void main() {
+  testWidgets('photo comments pause slideshows and omit timestamp actions', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      'include_photos': true,
+      'slideshow': true,
+      'slide_seconds': 2,
+    });
+    final photos = PhotoSettings();
+    await photos.load();
+    final store = _Notes('p:41');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      CatalogSource.channel,
+      (_) async => null,
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CatalogSource.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CommentsScope(
+            notifier: store,
+            child: VideoFeedPage(
+              videos: [
+                for (final id in ['41', '42'])
+                  AssetEntity(id: id, typeInt: 1, width: 300, height: 400),
+              ],
+              mode: MediaMode.photos,
+              photos: photos,
+              likesStore: LikesStore(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final page = tester.widget<PageView>(find.byType(PageView)).controller!;
+    tester
+        .widget<VideoFeedItem>(find.byKey(const ValueKey('p:41')))
+        .onPhotoReady!();
+    await tester.pump();
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(find.byTooltip('Add the first comment'));
+    expect(find.text('Leave a private note on this photo.'), findsOneWidget);
+    expect(find.byTooltip('Attach timestamp'), findsNothing);
+    expect(
+      tester
+          .widget<PhotoView>(find.byType(PhotoView).hitTestable().first)
+          .asset
+          .mediaKey,
+      'p:41',
+    );
+    await tester.pump(const Duration(seconds: 5));
+    expect(page.page, 0);
+    await tester.enterText(find.byType(TextField), 'Photo note');
+    await tester.pump();
+    await tap(find.byTooltip('Send'));
+    expect(store.rows.values.single['position'], isNull);
+    await tester.longPress(find.text('Photo note'));
+    await tester.pumpAndSettle();
+    expect(find.text('Jump to timestamp'), findsNothing);
+    await tap(find.text('Pin'));
+    expect(find.text('Pinned'), findsOneWidget);
+    await tap(find.byTooltip('Close comments'));
+    await tap(find.byTooltip('Comments, 1 comment'));
+    expect(find.text('Photo note'), findsOneWidget);
+    await tap(find.byTooltip('Close comments'));
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(page.page, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'private notes keep timestamps and playback state across menu actions',
     (tester) async {

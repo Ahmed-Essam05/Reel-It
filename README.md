@@ -57,17 +57,17 @@ Photos are optional and start **off** on both fresh installs and upgrades. Reel 
 - Mute/unmute toggle.
 - Scrubber with a live seek preview: while dragging, the app shows a generated video frame at the target position plus the current/total time (e.g. `00:14 / 01:02`). Tapping the scrubber seeks directly.
 - Tap with two fingers together to hide the controls and Android system bars. Swipe through videos in fullscreen. Repeat the two-finger tap to restore controls. Idle time never hides them.
-- The right side has Like, Comments (videos only), Save, Share and **More**. Open **More** for Info, Rename, Delete and actions specific to the current media.
+- The right side has Like, Comments, Save, Share and **More**. Open **More** for Info, Rename, Delete and actions specific to the current media.
 - Choose **More → Sort** in the viewer. Changing the sort order returns the viewer or grid to the first item. Home, Feed, Liked and each collection remember their own orders. Search and date results use a temporary order. **Watch order** restores the sequence from when you opened the history viewer. Returning to the history grid shows the latest plays first.
 - The screen stays awake during playback. Pausing, leaving the feed or backgrounding the app restores the normal timeout.
 
-### Private video comments
+### Private photo and video comments
 
-Tap the speech bubble below Like in any video viewer. The video keeps playing above the white sheet unless you paused it. Drag the sheet up to expand it or down to close it.
+Tap the speech bubble below Like on a photo or video. The current item stays visible above the white sheet. Slideshows pause while comments are open and resume after closing. Videos keep their play or pause state. Drag the sheet up to expand it or down to close it.
 
-- Type a private note and tap the arrow to save it. Tap the clock before sending to attach the moment you tapped it. Tap the saved time to jump back.
-- Long-press a note to edit, copy, pin, unpin or delete it. Pinned notes appear first. The same thread follows the video across Feed, Home, history and collections.
-- Notes stay in the local app database. Sharing the video shares only the file. Renaming works while Android keeps the same media ID. A new media ID can break the link. Clearing app data or uninstalling the app can erase your notes.
+- Type a private note and tap the arrow to save it. On videos, tap the clock before sending to attach the moment you tapped it. Tap the saved time to jump back.
+- Long-press a note to edit, copy, pin, unpin or delete it. Pinned notes appear first. The same thread follows the item across Feed, Home, Liked, collections and video history.
+- Notes stay in the local app database. Sharing a photo or video shares only the file. Renaming works while Android keeps the same media ID. A new media ID can break the link. Clearing app data or uninstalling the app can erase your notes.
 
 ### Saved — Likes and Collections
 - The heart button saves to the built-in album for the current media type.
@@ -252,7 +252,7 @@ Video access is requested on first launch. Android 11 and 12 use shared storage 
 
 | Data | Storage | Key |
 | --- | --- | --- |
-| Private video notes, timestamps and pins | SQLite | `comments` |
+| Private media notes, video timestamps and pins | SQLite | `comments` |
 | Liked videos | SQLite | `likes` |
 | Collections and pins | SQLite | `albums`, `members` |
 | Recent video IDs and positions in milliseconds | SQLite | `history` |
@@ -263,7 +263,7 @@ Video access is requested on first launch. Android 11 and 12 use shared storage 
 | Sort order | `SharedPreferences` | `video_sort_order`, `feed_sort_order`, `liked_sort`, `liked_photo_sort`, `album_sort_<name>` |
 | Media-management prompt shown | `SharedPreferences` | `prompted_manage_media` |
 
-Schema version 4 adds private comments with a per-video index independent of catalog cleanup.
+Schema version 4 adds private comments with an index by media key independent of catalog cleanup.
 
 Schema version 3 adds a separate photo table, indices and revision. Upgrades from v1 and v2 run in the SQLite upgrade transaction. Numeric video keys remain unchanged. Photo keys use a `p:` prefix, keeping equal numeric IDs independent across likes, membership, caches and actions. The app uses the aggregate external video and image collections. Limited access bypasses persistent catalog snapshots.
 

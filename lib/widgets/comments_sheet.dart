@@ -31,9 +31,10 @@ String _age(DateTime created) {
 Future<void> showComments(
   BuildContext context,
   CommentsStore store,
-  String video,
-  ValueNotifier<VideoPlayerController?> player,
-) => showGeneralDialog<void>(
+  String mediaKey,
+  ValueNotifier<VideoPlayerController?> player, {
+  Widget? photoPreview,
+}) => showGeneralDialog<void>(
   context: context,
   barrierLabel: 'Comments',
   transitionDuration: const Duration(milliseconds: 220),
@@ -43,7 +44,12 @@ Future<void> showComments(
       colorScheme: ColorScheme.fromSeed(seedColor: _pink)
           .copyWith(primary: _pink, surface: Colors.white),
     ),
-    child: CommentsSheet(store: store, video: video, player: player),
+    child: CommentsSheet(
+      store: store,
+      mediaKey: mediaKey,
+      player: player,
+      photoPreview: photoPreview,
+    ),
   ),
 );
 
@@ -51,11 +57,13 @@ class CommentsSheet extends StatefulWidget {
   const CommentsSheet({
     super.key,
     required this.store,
-    required this.video,
+    required this.mediaKey,
+    this.photoPreview,
     required this.player,
   });
   final CommentsStore store;
-  final String video;
+  final String mediaKey;
+  final Widget? photoPreview;
   final ValueNotifier<VideoPlayerController?> player;
   @override
   State<CommentsSheet> createState() => _CommentsSheetState();
@@ -69,7 +77,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
   final _text = TextEditingController();
   final _focus = FocusNode();
   final _keys = <int, GlobalKey>{};
-  List<VideoComment>? _notes;
+  List<MediaComment>? _notes;
   int? _edit, _position;
   bool _busy = false;
   VoidCallback? _retry;
@@ -91,7 +99,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
 
   Future<void> _load({int? reveal}) async {
     try {
-      final rows = await widget.store.thread(widget.video);
+      final rows = await widget.store.thread(widget.mediaKey);
       if (!mounted) return;
       setState(() {
         _notes = rows;
@@ -148,7 +156,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
     if (_text.text.trim().isEmpty || _busy) return;
     _write(
       () => widget.store.save(
-        widget.video,
+        widget.mediaKey,
         _text.text,
         id: _edit,
         position: _position,
@@ -164,7 +172,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
     player.seekTo(Duration(milliseconds: ms));
   }
 
-  Future<void> _menu(VideoComment note) async {
+  Future<void> _menu(MediaComment note) async {
     if (_busy) return;
     _focus.unfocus();
     final action = await showModalBottomSheet<String>(
@@ -210,7 +218,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
       case 'Pin':
       case 'Unpin':
         _write(() async {
-          await widget.store.pin(widget.video, note.id, !note.pinned);
+          await widget.store.pin(widget.mediaKey, note.id, !note.pinned);
           return note.id;
         });
       case 'Delete':
@@ -233,7 +241,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
         );
         if (yes == true && mounted) {
           _write(() async {
-            await widget.store.delete(widget.video, note.id);
+            await widget.store.delete(widget.mediaKey, note.id);
             return null;
           }, clear: _edit == note.id);
         }
@@ -248,7 +256,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
     ),
   );
 
-  Widget _row(VideoComment note) => Semantics(
+  Widget _row(MediaComment note) => Semantics(
     key: _keys.putIfAbsent(note.id, () => GlobalKey()),
     customSemanticsActions: {
       const CustomSemanticsAction(label: 'Comment actions'): () => _menu(note),
@@ -406,19 +414,23 @@ class _CommentsSheetState extends State<CommentsSheet> {
                             ),
                           ),
                         ),
-                        ValueListenableBuilder(
-                          valueListenable: widget.player,
-                          builder: (_, player, _) => IconButton(
-                            tooltip: 'Attach timestamp',
-                            icon: const Icon(Icons.schedule_rounded, size: 22),
-                            onPressed: player == null || _busy
-                                ? null
-                                : () => setState(
-                                    () => _position =
-                                        player.value.position.inMilliseconds,
-                                  ),
+                        if (widget.photoPreview == null)
+                          ValueListenableBuilder(
+                            valueListenable: widget.player,
+                            builder: (_, player, _) => IconButton(
+                              tooltip: 'Attach timestamp',
+                              icon: const Icon(
+                                Icons.schedule_rounded,
+                                size: 22,
+                              ),
+                              onPressed: player == null || _busy
+                                  ? null
+                                  : () => setState(
+                                      () => _position =
+                                          player.value.position.inMilliseconds,
+                                    ),
+                            ),
                           ),
-                        ),
                       ],
                     ),
                   ),
@@ -457,7 +469,7 @@ class _CommentsSheetState extends State<CommentsSheet> {
   @override
   Widget build(BuildContext context) {
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final count = widget.store.count(widget.video);
+    final count = widget.store.count(widget.mediaKey);
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
@@ -481,15 +493,17 @@ class _CommentsSheetState extends State<CommentsSheet> {
                       child: Center(child: child),
                     );
                   },
-                  child: ValueListenableBuilder(
-                    valueListenable: widget.player,
-                    builder: (_, player, _) => player == null
-                        ? const SizedBox.shrink()
-                        : AspectRatio(
-                            aspectRatio: player.value.aspectRatio,
-                            child: VideoPlayer(player),
-                          ),
-                  ),
+                  child:
+                      widget.photoPreview ??
+                      ValueListenableBuilder(
+                        valueListenable: widget.player,
+                        builder: (_, player, _) => player == null
+                            ? const SizedBox.shrink()
+                            : AspectRatio(
+                                aspectRatio: player.value.aspectRatio,
+                                child: VideoPlayer(player),
+                              ),
+                      ),
                 ),
                 NotificationListener<DraggableScrollableNotification>(
                   onNotification: (n) {
@@ -609,21 +623,21 @@ class _CommentsSheetState extends State<CommentsSheet> {
                                       if (_notes == null && _retry == null)
                                         const LinearProgressIndicator(),
                                       if (_notes?.isEmpty == true)
-                                        const Padding(
-                                          padding: EdgeInsets.symmetric(
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
                                             vertical: 36,
                                             horizontal: 20,
                                           ),
                                           child: Column(
                                             children: [
-                                              Icon(
+                                              const Icon(
                                                 Icons
                                                     .chat_bubble_outline_rounded,
                                                 size: 34,
                                                 color: _muted,
                                               ),
-                                              SizedBox(height: 12),
-                                              Text(
+                                              const SizedBox(height: 12),
+                                              const Text(
                                                 'No comments yet',
                                                 style: TextStyle(
                                                   fontSize: 17,
@@ -631,17 +645,21 @@ class _CommentsSheetState extends State<CommentsSheet> {
                                                   color: _ink,
                                                 ),
                                               ),
-                                              SizedBox(height: 5),
+                                              const SizedBox(height: 5),
                                               Text(
-                                                'Leave a private note on this video.',
+                                                widget.photoPreview == null
+                                                    ? 'Leave a private note on this video.'
+                                                    : 'Leave a private note on this photo.',
                                                 textAlign: TextAlign.center,
-                                                style: TextStyle(color: _muted),
+                                                style: const TextStyle(
+                                                  color: _muted,
+                                                ),
                                               ),
                                             ],
                                           ),
                                         ),
                                       for (final note
-                                          in _notes ?? <VideoComment>[])
+                                          in _notes ?? <MediaComment>[])
                                         _row(note),
                                     ],
                                   ),

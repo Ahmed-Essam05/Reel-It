@@ -34,6 +34,33 @@ void main() {
     await directory.delete(recursive: true);
   });
   test(
+    'photo and video notes with identical Android IDs stay separate',
+    () async {
+      final store = CommentsStore(db);
+      final video = await store.save('41', 'Clip', position: 1234);
+      final photo = await store.save('p:41', 'Picture', position: 9000);
+      await store.pin('p:41', photo, true);
+      await db.delete('photos');
+      await db.close();
+      db = await open();
+      final restored = CommentsStore(db);
+      await restored.load();
+      expect(restored.count('41'), 1);
+      expect(restored.count('p:41'), 1);
+      final note = (await restored.thread('p:41')).single;
+      expect(note.body, 'Picture');
+      expect(note.pinned, isTrue);
+      expect(note.position, isNull);
+      await restored.save('p:41', 'Edited picture', id: photo);
+      await restored.delete('p:41', video);
+      expect((await restored.thread('41')).single.position, 1234);
+      await restored.delete('p:41', photo);
+      expect(restored.count('p:41'), 0);
+      expect(restored.count('41'), 1);
+    },
+  );
+
+  test(
     'version 3 upgrade and catalog resets preserve private comments',
     () async {
       await db.execute('DROP TABLE comments');

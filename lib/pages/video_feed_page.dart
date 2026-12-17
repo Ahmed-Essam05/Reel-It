@@ -8,6 +8,7 @@ import 'package:video_player/video_player.dart';
 import '../services/collections_store.dart';
 import '../services/comments_store.dart';
 import '../widgets/comments_sheet.dart';
+import '../widgets/photo_view.dart';
 import '../services/likes_store.dart';
 import '../services/media.dart';
 import '../services/playback_store.dart';
@@ -159,6 +160,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   void _photoChanged() {
+    _refreshCommentPreview();
     if (widget.showBackButton &&
         widget.mode == MediaMode.photos &&
         widget.photos?.enabled == false) {
@@ -387,6 +389,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     }
     _schedule();
     if (oldIndex != _currentIndex) _zoomed = false;
+    _refreshCommentPreview();
     if (oldId != _currentId) {
       _resetBoost(oldId);
       _userPaused = false;
@@ -433,6 +436,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
+    _refreshCommentPreview();
     if (!_foreground) {
       _ready = null;
       _pointers.clear();
@@ -469,18 +473,63 @@ class _VideoFeedPageState extends State<VideoFeedPage>
   }
 
   ValueNotifier<VideoPlayerController?>? _commentPlayer;
-  String? _commentVideo;
+  String? _commentKey;
 
-  Future<void> _openComments(CommentsStore store, String id) async {
+  ValueNotifier<bool>? _photoPreviewVisible;
+
+  void _refreshCommentPreview() {
+    final preview = _photoPreviewVisible;
+    if (preview == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (identical(preview, _photoPreviewVisible)) {
+        preview.value =
+            mounted &&
+            _foreground &&
+            widget.isActive &&
+            _commentKey == _currentId &&
+            widget.photos?.enabled == true &&
+            widget.photos?.checking == false;
+      }
+    });
+  }
+
+  Future<void> _openComments(CommentsStore store, AssetEntity asset) async {
+    final id = asset.mediaKey;
     if (_currentId != id || _commentPlayer != null) return;
     final player = ValueNotifier<VideoPlayerController?>(_controllers[id]);
-    _commentVideo = id;
+    _commentKey = id;
     _commentPlayer = player;
+    final visible = asset.isPhoto ? ValueNotifier(true) : null;
+    _photoPreviewVisible = visible;
+    if (visible != null) _sheet(true);
     try {
-      await showComments(context, store, id, player);
+      await showComments(
+        context,
+        store,
+        id,
+        player,
+        photoPreview: visible == null
+            ? null
+            : ValueListenableBuilder(
+                valueListenable: visible,
+                builder: (_, show, child) =>
+                    show ? child! : const SizedBox.shrink(),
+                child: PhotoView(
+                  asset: asset,
+                  blur: widget.photos?.blurred ?? true,
+                  hidden: true,
+                  current: false,
+                  onReady: null,
+                  onZoom: null,
+                ),
+              ),
+      );
     } finally {
+      _photoPreviewVisible = null;
+      visible?.dispose();
+      if (visible != null) _sheet(false);
       _commentPlayer = null;
-      _commentVideo = null;
+      _commentKey = null;
       player.dispose();
     }
   }
@@ -497,7 +546,7 @@ class _VideoFeedPageState extends State<VideoFeedPage>
     if (preview != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (identical(_commentPlayer, preview)) {
-          preview.value = _commentVideo == _visibleId ? _visiblePlayer : null;
+          preview.value = _commentKey == _visibleId ? _visiblePlayer : null;
         }
       });
     }
@@ -959,9 +1008,9 @@ class _VideoFeedPageState extends State<VideoFeedPage>
                         _foreground,
                     blur: widget.photos?.blurred ?? true,
                     onQuickActions: () => _quickActions(asset),
-                    onComments: asset.isPhoto || comments == null
+                    onComments: comments == null
                         ? null
-                        : () => _openComments(comments, asset.mediaKey),
+                        : () => _openComments(comments, asset),
                     commentCount: comments?.count(asset.mediaKey) ?? 0,
                     onPhotoReady: () {
                       if (mounted && _currentId == asset.mediaKey) {
